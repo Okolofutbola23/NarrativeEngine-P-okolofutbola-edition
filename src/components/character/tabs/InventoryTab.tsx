@@ -1,27 +1,53 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { LayoutGrid, List, GripVertical } from 'lucide-react';
+import {
+    DndContext, closestCenter, pointerWithin, PointerSensor, KeyboardSensor,
+    useSensor, useSensors, useDraggable, useDroppable, type DragEndEvent, type CollisionDetection,
+} from '@dnd-kit/core';
+import { CSS } from '@dnd-kit/utilities';
+import { arrayMove } from '@dnd-kit/sortable';
 import { useAppStore } from '../../../store/useAppStore';
-import { scanInventory } from '../../../services/inventoryParser';
+import { scanInventory } from '../../../features/inventory/inventoryParser';
 import { toast } from '../../Toast';
 import type { EndpointConfig, ProviderConfig, InventoryItemCategory, InventoryItem } from '../../../types';
-import { normalizeInventoryItem } from '../../../types';
+import { normalizeInventoryItem, normalizeLocationTag } from '../../../types';
 import { isItemInSignatureKit } from '../../../utils/signatureKitMatch';
 import { searchInventory } from '../../../utils/inventorySearch';
 import { Trash2 } from '../../icons/narrativeIcons';
+import { InventoryGrid } from '../../../features/inventory/InventoryGrid';
+import { InventoryList } from '../../../features/inventory/InventoryList';
+import { KeywordsInput } from '../../inventory/KeywordsInput';
 
 // Local copy of the ledger's tab union -- deliberately not imported from
 // CharacterLedgerModal, which imports this file.
 type LedgerTab = 'sheet' | 'record' | 'inventory' | 'stats';
 
-const ALL_CATS: (InventoryItemCategory | 'all' | 'equipped')[] = ['all', 'equipped', 'weapon', 'armor', 'consumable', 'currency', 'key', 'misc'];
+const ALL_CATS: (InventoryItemCategory | 'all' | 'equipped')[] = [
+    'all', 'equipped', 'weapon', 'armor', 'ammo', 'ranged', 'vehicle', 'consumable', 'medical', 'tool', 'key', 'currency', 'parts', 'chemical', 'info', 'misc',
+];
 const DISPLAY_LABEL: Record<string, string> = {
-    all: 'All',
-    equipped: 'Equipped',
-    weapon: 'Weapon',
-    armor: 'Armor',
-    consumable: 'Consumable',
-    currency: 'Currency',
-    key: 'Key',
-    misc: 'Misc',
+    all: 'All', equipped: 'Equipped', weapon: 'Weapon', armor: 'Armor', ammo: 'Ammo', ranged: 'Ranged', vehicle: 'Vehicle',
+    consumable: 'Consumable', medical: 'Medical', tool: 'Tool', key: 'Key', currency: 'Currency',
+    parts: 'Parts', chemical: 'Chemical', info: 'Info', misc: 'Misc',
+};
+
+const EDITABLE_CATS: InventoryItemCategory[] = [
+    'weapon', 'armor', 'ammo', 'ranged', 'vehicle', 'consumable', 'medical', 'tool', 'key', 'currency', 'parts', 'chemical', 'info', 'misc',
+];
+
+type ViewMode = 'grid' | 'list';
+
+/**
+ * A drag over a location tab must win over the nearest sortable cell, which a
+ * plain `closestCenter` would pick instead because the tabs are small. Location
+ * tabs therefore only collide while the pointer is inside them; everything else
+ * falls back to `closestCenter` for reordering (list rows are not droppables,
+ * so releasing a row away from a tab resolves to nothing and moves nothing).
+ */
+const inventoryCollisionDetection: CollisionDetection = (args) => {
+    const overLocationTab = pointerWithin(args).filter((c) => String(c.id).startsWith('loc:'));
+    if (overLocationTab.length > 0) return overLocationTab;
+    return closestCenter(args).filter((c) => !String(c.id).startsWith('loc:'));
 };
 
 function SceneTag({ lastScene }: { lastScene: string }) {
@@ -51,9 +77,25 @@ function InventoryRow({
     onToggleSelected?: (id: string) => void;
 }) {
     const [expanded, setExpanded] = useState(false);
+    // List rows reorder only via the grip handle, so text fields stay usable.
+    const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: it.id });
+    const style = {
+        transform: CSS.Translate.toString(transform),
+        opacity: isDragging ? 0.4 : undefined,
+        zIndex: isDragging ? 50 : undefined,
+    };
     return (
-        <div className={`border rounded transition-colors ${selected ? 'border-danger/60 bg-danger/5' : 'border-border/30 hover:border-border/60'}`}>
+        <div ref={setNodeRef} style={style} className={`border rounded transition-colors ${selected ? 'border-danger/60 bg-danger/5' : 'border-border/30 hover:border-border/60'}`}>
             <div className="flex items-center gap-2 px-2 py-1 text-[10px]">
+                <button
+                    {...attributes}
+                    {...listeners}
+                    className="text-text-dim/30 hover:text-text-primary cursor-grab active:cursor-grabbing shrink-0 touch-none"
+                    title="Drag to a Location Tag to move"
+                    aria-label={`Drag ${it.name}`}
+                >
+                    <GripVertical size={12} />
+                </button>
                 {/* The two checkboxes swap rather than sit side by side, so a
                     tick in select mode can never be mistaken for Equipped. */}
                 {selectMode ? (
@@ -108,7 +150,7 @@ function InventoryRow({
                     value={it.category}
                     onChange={(e) => onUpdate(it.id, { category: e.target.value as InventoryItemCategory })}
                 >
-                    {(['weapon', 'armor', 'consumable', 'currency', 'key', 'misc'] as InventoryItemCategory[]).map((c) => (
+                    {EDITABLE_CATS.map((c) => (
                         <option key={c} value={c}>{c[0].toUpperCase()}{c.slice(1)}</option>
                     ))}
                 </select>
@@ -136,10 +178,12 @@ function InventoryRow({
                     </div>
                     <div className="flex items-center gap-2">
                         <span className="text-[9px] text-text-dim/50 w-14">Keywords</span>
-                        <input
+                        <KeywordsInput
+                            value={it.keywords}
+                            syncKey={it.id}
+                            onCommit={(keywords) => onUpdate(it.id, { keywords })}
                             className="flex-1 bg-void border border-border/30 rounded text-[10px] px-1 outline-none focus:border-terminal"
-                            value={it.keywords.join(', ')}
-                            onChange={(e) => onUpdate(it.id, { keywords: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })}
+                            placeholder="comma, separated"
                         />
                     </div>
                     <div className="flex items-center gap-2">
@@ -226,6 +270,34 @@ function RawInventoryEditor({ items, onCommit }: { items: InventoryItem[]; onCom
     );
 }
 
+function LocationTab({
+    tag,
+    count,
+    active,
+    onSelect,
+}: {
+    tag: string | null;
+    count: number;
+    active: boolean;
+    onSelect: () => void;
+}) {
+    const droppableId = tag === null ? null : 'loc:' + tag;
+    const { setNodeRef, isOver } = useDroppable({ id: droppableId ?? 'all-locations', disabled: droppableId === null });
+    return (
+        <button
+            ref={setNodeRef}
+            onClick={onSelect}
+            className={`px-2 py-0.5 text-[9px] uppercase tracking-wider rounded border transition-colors ${
+                active
+                    ? 'bg-ice/10 border-ice text-ice'
+                    : 'bg-void border-border/50 text-text-dim/60 hover:text-text-dim hover:border-border'
+            } ${isOver ? 'ring-2 ring-ice ring-offset-1 ring-offset-void' : ''}`}
+        >
+            {tag === null ? 'All Locations' : tag} ({count})
+        </button>
+    );
+}
+
 /**
  * Character Ledger — Inventory tab.
  *
@@ -247,12 +319,31 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
     const getActiveStoryEndpoint = useAppStore((s) => s.getActiveStoryEndpoint);
 
     const [activeTab, setActiveTab] = useState<InventoryItemCategory | 'all' | 'equipped'>('all');
+    const [activeLocationTag, setActiveLocationTag] = useState<string | null>(null);
     const [search, setSearch] = useState('');
+    const [viewMode, setViewMode] = useState<ViewMode>(() => {
+        try {
+            const saved = window.localStorage.getItem('narrative-engine.inventory.viewMode');
+            return saved === 'grid' || saved === 'list' ? saved : 'list';
+        } catch {
+            return 'list';
+        }
+    });
+    useEffect(() => {
+        try { window.localStorage.setItem('narrative-engine.inventory.viewMode', viewMode); } catch { /* storage unavailable */ }
+    }, [viewMode]);
     const [rawEdit, setRawEdit] = useState(false);
     const [isScanningInventory, setIsScanningInventory] = useState(false);
     const [selectMode, setSelectMode] = useState(false);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
     const [confirmingDelete, setConfirmingDelete] = useState(false);
+    const [detailId, setDetailId] = useState<string | null>(null);
+    const toggleDetail = (id: string) => setDetailId((prev) => (prev === id ? null : id));
+
+    const sensors = useSensors(
+        useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+        useSensor(KeyboardSensor),
+    );
 
     const getCurrentSceneId = (): string => {
         if (archiveIndex.length === 0) return '1';
@@ -293,7 +384,7 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
             lastUsedScene: '000',
             importance: 5,
             notes: '',
-            locationTag: 'inventory',
+            locationTag: activeLocationTag ?? 'inventory',
         });
         setInventoryItems([...inventoryItems, newItem]);
     };
@@ -328,6 +419,10 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
         changeSelection(next);
     };
 
+    const updateMany = (ids: Set<string>, patch: Partial<InventoryItem>) => {
+        setInventoryItems(inventoryItems.map((it) => ids.has(it.id) ? normalizeInventoryItem({ ...it, ...patch }) : it));
+    };
+
     // Rows the Signature Kit also names. Display only -- the two stores stay separate.
     const sigItemIds = useMemo(
         () => new Set(inventoryItems.filter((it) => isItemInSignatureKit(it, kit)).map((it) => it.id)),
@@ -341,9 +436,24 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
         for (const it of inventoryItems) {
             counts[it.category] = (counts[it.category] || 0) + 1;
             if (it.equipped) counts.equipped = (counts.equipped || 0) + 1;
+            const loc = normalizeLocationTag(it.locationTag);
+            counts[`loc:${loc}`] = (counts[`loc:${loc}`] || 0) + 1;
         }
         return counts;
     }, [inventoryItems]);
+
+    const locationTags = useMemo(() => {
+        const set = new Set<string>();
+        for (const it of inventoryItems) set.add(normalizeLocationTag(it.locationTag));
+        return Array.from(set).sort();
+    }, [inventoryItems]);
+
+    // Move-to targets: every tag in use plus the default, so items can always
+    // go back to "inventory".
+    const moveOptions = useMemo(
+        () => Array.from(new Set([...locationTags, 'inventory'])).sort((a, b) => a.localeCompare(b)),
+        [locationTags],
+    );
 
     const filteredItems = useMemo(() => {
         let list = inventoryItems;
@@ -354,9 +464,12 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                 list = list.filter((it) => it.category === activeTab);
             }
         }
+        if (activeLocationTag) {
+            list = list.filter((it) => normalizeLocationTag(it.locationTag) === activeLocationTag);
+        }
         // A search ranks best match first; with no query this is plain A-Z.
         return searchInventory(list, search);
-    }, [inventoryItems, activeTab, search]);
+    }, [inventoryItems, activeTab, activeLocationTag, search]);
 
     // Selection survives changing the filter so it can be built up across
     // categories, which means some of it may be off screen. Always say so.
@@ -383,7 +496,38 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
         exitSelectMode();
     };
 
+    const handleBulkMove = (tag: string) => {
+        if (selectedIds.size === 0) return;
+        const target = normalizeLocationTag(tag);
+        updateMany(selectedIds, { locationTag: target });
+        exitSelectMode();
+    };
+
+    const handleDragEnd = (event: DragEndEvent) => {
+        const { active, over } = event;
+        if (!over) return;
+        const activeId = String(active.id);
+        const overId = String(over.id);
+        if (overId.startsWith('loc:')) {
+            const target = overId.slice(4);
+            const ids = selectedIds.has(activeId) && selectedIds.size > 1 ? selectedIds : new Set([activeId]);
+            updateMany(ids, { locationTag: target });
+            clearSelection();
+            return;
+        }
+        if (activeId !== overId) {
+            const oldIndex = inventoryItems.findIndex((it) => it.id === activeId);
+            const newIndex = inventoryItems.findIndex((it) => it.id === overId);
+            if (oldIndex !== -1 && newIndex !== -1) {
+                setInventoryItems(arrayMove(inventoryItems, oldIndex, newIndex));
+            }
+        }
+    };
+
+    const clearSelection = () => setSelectedIds(new Set());
+
     return (
+        <DndContext sensors={sensors} collisionDetection={inventoryCollisionDetection} onDragEnd={handleDragEnd}>
         <div className="px-4 py-4 space-y-4">
             <div className="flex items-center gap-2">
                 <button
@@ -395,6 +539,24 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                 >
                     {rawEdit ? 'Grid View' : 'Raw Edit'}
                 </button>
+                <div className="flex bg-surface border border-border rounded overflow-hidden">
+                    <button
+                        onClick={() => setViewMode('grid')}
+                        className={`p-1.5 transition-colors ${viewMode === 'grid' && !rawEdit ? 'bg-terminal text-void' : 'text-text-dim hover:text-text-primary'}`}
+                        title="Grid view"
+                        aria-label="Grid view"
+                    >
+                        <LayoutGrid size={14} />
+                    </button>
+                    <button
+                        onClick={() => setViewMode('list')}
+                        className={`p-1.5 transition-colors ${viewMode === 'list' && !rawEdit ? 'bg-terminal text-void' : 'text-text-dim hover:text-text-primary'}`}
+                        title="List view"
+                        aria-label="List view"
+                    >
+                        <List size={14} />
+                    </button>
+                </div>
             </div>
 
             <div>
@@ -461,6 +623,14 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                             </button>
                         </div>
 
+                        {/* Location tabs (drop targets) */}
+                        <div className="flex flex-wrap gap-1 mb-2">
+                            <LocationTab tag={null} count={inventoryItems.length} active={activeLocationTag === null} onSelect={() => setActiveLocationTag(null)} />
+                            {locationTags.map((loc) => (
+                                <LocationTab key={loc} tag={loc} count={tabCounts[`loc:${loc}`] || 0} active={activeLocationTag === loc} onSelect={() => setActiveLocationTag(loc)} />
+                            ))}
+                        </div>
+
                         {selectMode && (
                             <div className="flex flex-wrap items-center gap-3 mb-2 px-2 py-1 border border-border/30 rounded text-[10px] text-text-dim">
                                 <label className="flex items-center gap-2 cursor-pointer">
@@ -479,6 +649,26 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                                     {selectedItems.length} selected
                                     {selectedHidden > 0 && <span className="text-danger"> ({selectedHidden} not shown)</span>}
                                 </span>
+                                <label className="flex items-center gap-1" title={`Move selected items to a location tag (${selectedIds.size} selected)`}>
+                                    <span className="uppercase tracking-wider">Move to</span>
+                                    <select
+                                        aria-label="Move selected items to location"
+                                        className="bg-void border border-border/50 rounded px-1 py-0.5 text-[10px] text-text-primary outline-none focus:border-terminal disabled:opacity-40"
+                                        value=""
+                                        disabled={selectedIds.size === 0}
+                                        onChange={(e) => {
+                                            const tag = e.target.value;
+                                            if (!tag) return;
+                                            e.currentTarget.value = '';
+                                            handleBulkMove(tag);
+                                        }}
+                                    >
+                                        <option value="">Location…</option>
+                                        {moveOptions.map((tag) => (
+                                            <option key={tag} value={tag}>{tag}</option>
+                                        ))}
+                                    </select>
+                                </label>
                                 <button
                                     onClick={handleBulkDelete}
                                     disabled={selectedItems.length === 0}
@@ -491,24 +681,37 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                         )}
 
                         {/* List */}
-                        <div className="space-y-1 max-h-[300px] overflow-y-auto pr-1 custom-scrollbar">
-                            {filteredItems.map((it) => (
-                                <InventoryRow
-                                    key={it.id}
-                                    it={it}
-                                    onUpdate={updateItem}
-                                    onRemove={removeItem}
-                                    inKit={sigItemIds.has(it.id)}
-                                    onOpenKit={() => onNavigateTab?.('sheet')}
-                                    selectMode={selectMode}
-                                    selected={selectedIds.has(it.id)}
-                                    onToggleSelected={toggleSelected}
-                                />
-                            ))}
-                            {filteredItems.length === 0 && (
-                                <div className="text-[10px] text-text-dim/40 text-center py-4">No items match.</div>
-                            )}
-                        </div>
+                        {viewMode === 'grid' ? (
+                            <InventoryGrid
+                                items={filteredItems}
+                                onUpdate={updateItem}
+                                onRemove={removeItem}
+                                selectedId={detailId}
+                                onSelect={toggleDetail}
+                                selectedIds={selectedIds}
+                                onToggleSelect={toggleSelected}
+                            />
+                        ) : (
+                            <InventoryList
+                                items={filteredItems}
+                                onUpdate={updateItem}
+                                onRemove={removeItem}
+                                selectedIds={selectedIds}
+                                onToggleSelect={toggleSelected}
+                                renderRow={({ it, onUpdate, onRemove }) => (
+                                    <InventoryRow
+                                        it={it}
+                                        onUpdate={onUpdate}
+                                        onRemove={onRemove}
+                                        inKit={sigItemIds.has(it.id)}
+                                        onOpenKit={() => onNavigateTab?.('sheet')}
+                                        selectMode={selectMode}
+                                        selected={selectedIds.has(it.id)}
+                                        onToggleSelected={toggleSelected}
+                                    />
+                                )}
+                            />
+                        )}
                     </>
                 )}
 
@@ -524,5 +727,6 @@ export function InventoryTab({ onNavigateTab }: { onNavigateTab?: (tab: LedgerTa
                 </div>
             </div>
         </div>
+        </DndContext>
     );
 }
