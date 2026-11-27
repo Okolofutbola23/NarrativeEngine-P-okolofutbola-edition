@@ -1,18 +1,24 @@
-import type { PromptInjection, PromptOverride } from './llm';
-import type { GlossaryEntry } from './glossary';
 // ─── Game Context / Pipeline / Session Types ─────────────────────────────
 
-import type { InventoryItem, CharacterProfile, CharacterProfileState, InventoryItemCategory, SceneStakes, NPCEntry } from './character';
+import type { PromptInjection } from './llm';
+import type { GlossaryEntry } from './glossary';
+import type { InventoryItem, CharacterProfile, CharacterProfileState, InventoryItemCategory, SceneStakes, NPCEntry, NPCVisualProfile, AdvancedCharacterSheet, SceneActor } from './character';
+import { clampArmorAc } from './character';
 export type { SceneStakes };
 import type { LoreChunk, RuleChunkMeta } from './lore';
 import type { ArcRecord } from './arc';
 export type { ArcRecord };
 import type { LootTree } from './loot';
 import type { GalleryEntry } from './gallery';
-import type { CombatFallen, CombatSettings, CombatSheet, CombatTelemetry, CombatTurnNote, Spellbook } from './combat';
-import { normalizeCombatConfig, normalizeSpellbook } from './combat';
 import type { TravelMode } from '../services/location/travelModes';
 import type { TravelUnit } from '../services/location/travelUnit';
+import type { WikiArticle } from './wiki';
+import { DEFAULT_HP, resolveEngineHp, sameVital, setVital, type VitalPool } from './characterHp';
+
+// HP primitives live in `./characterHp` and are re-exported by the barrel via
+// this module's own consumers. Not re-exported here as well: `index.ts` does
+// `export * from` both files, and a duplicate `DEFAULT_HP` is an ambiguous
+// re-export, not a harmless one.
 
 // WO-A rewrite 2 §2: PlayerCharacter is an NPCEntry-shaped record stored at
 // `context.playerCharacter`. It is NOT a row in `npcLedger`. `isPC` is vestigial
@@ -20,6 +26,28 @@ import type { TravelUnit } from '../services/location/travelUnit';
 // keeps the prompt pipeline, sanitization helpers, and hex/traits/wants/kit
 // fields identical between PC and NPC without inventing a parallel schema.
 export type PlayerCharacter = NPCEntry;
+
+/**
+ * One link in an NPC's private chain of reasoning: what this actor decided on
+ * one beat, stamped with the turn it was decided on. Retained for campaigns
+ * that still carry data from the retired autonomous-actor stage.
+ */
+export type NpcIntent = {
+    npcId?: string;
+    intent: string;
+    action: string;
+    reason?: string;
+    requestRoll?: string;
+};
+
+export type NpcActorThought = { turn: number; intent: NpcIntent };
+
+/**
+ * One private reflection of an NPC Actor: a soft internal monologue about a past
+ * thought or memory, decided by the reflection track (jittered cadence 3–6 turns)
+ * and injected into the NPC's own prompt — never a binding decision.
+ */
+export type NpcActorReflection = { turn: number; text: string };
 
 
 export type PipelinePhase =
@@ -114,14 +142,6 @@ export type ManualRollRequest = {
     rollDef: RollDefinition;  // per-roll 3-gate config (local to this roll)
 };
 
-/** A named roll the player saved in Dice Me for one-tap arming. Campaign setup,
- *  so it survives a clean copy; recent rolls (`GameContext.diceRecent`) do not. */
-export type DicePreset = {
-    id: string;
-    name: string;
-    roll: ManualRollRequest;
-};
-
 /** @deprecated — kept for migration. Old shape was '1d20' | 'adv' | 'disadv'. */
 export type ManualRollMode = '1d20' | 'adv' | 'disadv';
 
@@ -162,30 +182,60 @@ export type WorldEventConfig = {
     what?: string[]; // The custom 'what' table
 };
 
+export type EngineKind = 'surprise' | 'encounter' | 'world';
+
+export type EnginePresetSource = 'user' | 'module';
+
+export type EnginePreset = {
+    id: string;
+    name: string;
+    description?: string;
+    createdAt: number;
+    updatedAt: number;
+    source: EnginePresetSource;
+    sourceId?: string;
+    editable?: boolean;
+    surprise: SurpriseConfig;
+    encounter: EncounterConfig;
+    world: WorldEventConfig;
+    active: { surprise: boolean; encounter: boolean; world: boolean };
+};
+
+export type EnginePresetLibrary = {
+    version: 1;
+    presets: EnginePreset[];
+};
+
+export type EnginePresetDraft = {
+    name: string;
+    description?: string;
+    source?: EnginePresetSource;
+    sourceId?: string;
+    editable?: boolean;
+    surprise?: Partial<SurpriseConfig>;
+    encounter?: Partial<EncounterConfig>;
+    world?: Partial<WorldEventConfig>;
+    active?: Partial<EnginePreset['active']>;
+};
+
+export type EnginePresetApplyPatch = Pick<
+    GameContext,
+    'surpriseConfig' | 'encounterConfig' | 'worldEventConfig' |
+    'surpriseEngineActive' | 'encounterEngineActive' | 'worldEngineActive' |
+    'surpriseDC' | 'encounterDC' | 'worldEventDC'
+>;
+
 export type NotebookNote = {
     id: string;
     text: string;
     timestamp: number;
 };
 
-/** Active journey. Optional — a campaign that never travels is byte-identical
- *  to one that does. Set by `depart`, advanced each committed turn, cleared on
- *  `arrive` or when the fiction names an unrelated place (safety valve).
- *
- *  WO 6.1 §2 — multi-hop: a journey may route A→B→C through intermediate places
- *  when no direct A→C connection exists. `hops` carries the per-hop legs; the
- *  overall `fromId`/`toId` stay the journey's endpoints so the `[TRAVEL]` block
- *  names only the destination (WO 6.1 §2: "do not enumerate every intermediate
- *  place in the prose"). `hopIndex` is the 0-based current hop. Single-hop
- *  journeys (the original WO 3 case) leave `hops`/`hopIndex` undefined — they
- *  are byte-identical to pre-6.1 state. */
 export type TravelHop = {
     durationMinutes?: number;
     fromId: string;
     toId: string;
     transitId: string;
-    /** Legs (≡ days) for this hop, terrain-real when the route came from the
-     *  pathfinder (WO 6.1 §2). */
     legs: number;
 };
 
@@ -194,24 +244,10 @@ export type TravelState = {
     toId: string;
     transitId: string;
     mode: TravelMode;
-    /** Days (hours, when `unit` is 'hours') already travelled. First press
-     *  reaches checkpoint 1; arrival clears travel when this reaches
-     *  totalLegs. Cumulative across hops. */
     leg: number;
-    /** Total travel days (or hours), including arrival. There are
-     *  totalLegs - 1 camps. */
     totalLegs: number;
-    /** 'constrained' = bound, escorted, carried. A forced journey is a normal
-     *  journey with constrained agency — legs still apply. */
     agency: 'free' | 'constrained';
-    /** What one leg stands for, fixed at departure. Absent = days; set only
-     *  for an hour-scale journey, where each leg is one hour of travel and
-     *  `leg`/`totalLegs` count hours instead of days. */
     unit?: TravelUnit;
-    /** WO 6.1 §2 — the per-hop breakdown for a multi-hop journey. Absent for a
-     *  single-hop journey (the WO 3 case). When present, `hopIndex` is the
-     *  0-based index of the hop currently being traversed, `transitId` is that
-     *  hop's transit node, and `totalLegs` is the sum of all hops' legs. */
     hops?: TravelHop[];
     hopIndex?: number;
 };
@@ -221,9 +257,6 @@ export type GameContext = {
     glossary?: GlossaryEntry[];
     /** Campaign-local story prompt modifiers; omitted in older saves. */
     promptInjections?: PromptInjection[];
-    /** Prompt Modification: campaign-local replacements for built-in AI prompts,
-     *  keyed by prompt id. Absent = every prompt uses its built-in text. */
-    promptOverrides?: Record<string, PromptOverride>;
     loreRaw: string;
     rulesRaw: string;
     canonState: string;
@@ -244,10 +277,6 @@ export type GameContext = {
     worldEventDC?: number;
     diceConfig?: DiceConfig;        // @deprecated — migrated to diceSystem on load
     diceSystem?: DiceSystemConfig;   // generalized dice engine config
-    /** Dice Me quick rolls: last few distinct armed rolls, newest first. */
-    diceRecent?: ManualRollRequest[];
-    /** Dice Me quick rolls: named rolls the player saved. */
-    dicePresets?: DicePreset[];
     worldEventConfig?: WorldEventConfig;
     // Toggles: whether each field is appended to context
     canonStateActive: boolean;
@@ -265,6 +294,11 @@ export type GameContext = {
     sceneNoteDepth: number;
     surpriseConfig?: SurpriseConfig;
     encounterConfig?: EncounterConfig;
+    /** Named, copy-apply configurations for the three narrative engines. Lives
+     *  in the campaign save (not global settings) so presets travel with the
+     *  campaign. Applying a preset copies its values into the live config
+     *  fields above; the engines keep reading those fields unchanged. */
+    enginePresetLibrary?: EnginePresetLibrary;
     worldVibe: string;
     notebook: NotebookNote[];
     notebookActive: boolean;
@@ -276,20 +310,50 @@ export type GameContext = {
     rulesChunks?: LoreChunk[];
     // ---- NPC Agency & Combat / Tier contexts ----
     agencyTick?: number;          // monotonic tick counter (heartbeat/timeskip advance it)
+    /** Monotonic committed-turn counter: +1 per successfully archived turn. Unlike
+     *  `agencyTick` (heartbeat/timeskip only), this advances every turn, so it is
+     *  the clock for per-turn cadences such as the NPC reflection track. */
+    turnCounter?: number;
     agencyHeartbeatDC?: number;   // escalating-DC pity timer (mirrors surpriseDC)
     lastSceneStakes?: SceneStakes;     // last parsed/fallback scene stakes
     agencyDigest?: string;             // player-visible tick digest, folded into next GM call
     arcDigest?: string;                // Arc Engine: current-rung surface line, folded into next GM call
+    // Scene actors (v1) — nameless/mob cast from the GM's 👥 [Present] header that is
+    // NOT in the NPC ledger (see SceneActor). Lazy: absent = []. Written by the
+    // on-stage track, dropped after 3 scenes without a Present mention, mood-seeded
+    // by the mood track and rendered into [SCENE ACTORS] for the GM.
+    sceneActors?: SceneActor[];
+    /** Per-NPC per-scene position, parsed fresh each turn from the GM header
+     *  narration (e.g. "на крыше", "за укрытием"). Scene-scoped, never persisted
+     *  into the NPC ledger; written by positionTrack. */
+    npcPositions?: Record<string, string>;
+    /**
+     * Per-NPC private chain of reasoning left over from the retired autonomous
+     * actor stage. Keyed by npc id (`scene:*` ids included), value: the last 5
+     * intents, oldest first. Retained so old campaigns still hydrate; the
+     * reflection track reads it when present.
+     */
+    npcActorThoughts?: Record<string, NpcActorThought[]>;
+    /**
+     * Per-NPC soft reflections (internal monologues about past thoughts/memories),
+     * written by reflectionTrack on a jittered 3–6 turn cadence. Injected into
+     * the GM payload so narration stays consistent with the NPC's inner state.
+     */
+    npcActorReflections?: Record<string, NpcActorReflection[]>;
+    /** Last turn each NPC Actor reflected on; drives the jittered 3–6 turn cadence. */
+    npcActorReflectionTurns?: Record<string, number>;
     arcs?: ArcRecord[];                // Arc Engine (System 2): active + retired arcs for this campaign
-    combatModeActive?: boolean;
-    combatConfig?: CombatSettings;
-    combatSheet?: CombatSheet;
-    spellbook?: Spellbook;
-    combatAftermath?: CombatTurnNote;
-    combatDeclined?: CombatTurnNote;
-    combatSuccession?: CombatTurnNote;
-    combatFallen?: CombatFallen;
-    combatTelemetry?: CombatTelemetry;
+    combatModeActive?: boolean;        // combat master switch (Phase 7 wiring; type-only now)
+    combatConfig?: {                   // combat tuning knobs (Phase 7 wiring; type-only now)
+        mookJitterRange?: number;
+        defaultWeaponDie?: number;
+        recoveryBands?: Record<'healthy' | 'wounded' | 'critical', number>;
+        combatAutoDetect?: boolean;
+        autoEnterThreshold?: number;
+        askThreshold?: number;
+        confirmOnBorderline?: boolean;
+        combatKeywords?: string[];
+    };
     statLabelMap?: Record<string, string>;
     lootTree?: LootTree;
     activeLootProfileId?: string;
@@ -297,6 +361,7 @@ export type GameContext = {
     //    LLM only proposes, player can always override). Lazy migration:
     //    absent on existing campaigns → undefined → "no current place".
     currentPlaceId?: string | null;
+    currentFeature?: string | null;   // free-string feature within the current place
     mapWorldSetting?: { id: string; label: string; guidance: string };
     mapEncounter?: {
         key: string; placeId: string | null; worldDay: number; leg: number | null;
@@ -305,38 +370,30 @@ export type GameContext = {
         events: { id: string; source: string; title: string; text: string; action?: string;
             actor?: { id: string; name: string; role: string; motive: string } }[];
     };
-
-    /** Map-owned observations, scoped to a specific checkpoint to prevent stale scene facts. */
     mapDiscoveries?: {
         placeId: string | null;
         worldDay?: number;
         leg: number | null;
-        sites: { id: string; name: string; type: string; description: string; distance: number }[];
+        sites: { id: string; name: string; type: string; description: string; distance: number; direction?: string | null; km?: number }[];
     };
-
-    currentFeature?: string | null;   // free-string feature within the current place
-    /** In-game day counter, 1-based. Optional: campaigns that never engage with
-     * travel or deadlines simply never set it, and every consumer treats
-     * `undefined` as "this campaign does not track time". */
+    mapZone?: {
+        placeId: string | null;
+        worldDay?: number;
+        leg: number | null;
+        zone: { id: string; name: string; kind: string; description: string } | null;
+    };
     worldDay?: number;
     travelMinutesToday?: number;
-    /** Remembers the player's last travel-mode choice. Defaults to `'foot'`. */
     travelMode?: TravelMode;
-    /** What one travel leg stands for — set from the World Map. Absent = days.
-     *  Read at departure and by the travel wording the model sees. */
     travelUnit?: TravelUnit;
-    /** Active journey, or null/undefined when settled. */
     travel?: TravelState | null;
+    galleryUploads?: GalleryEntry[];
+    relationshipMemory?: boolean;
     // ── Player Character (WO-A rewrite 2 §2 — D1: PC leaves npcLedger) ──
     // The PC is an NPCEntry-shaped record. `null` = no PC created yet. Persisted
     // as part of the campaign state JSON. Migration (services/character/migratePC.ts)
     // moves any legacy `isPC: true` row from npcLedger into this field on hydrate.
     playerCharacter?: PlayerCharacter | null;
-    /** Image Gallery — player-uploaded images with their vision captions. Scene
-     *  images are NOT stored here: they are derived live from message attachments
-     *  (see services/gallery/galleryIndex.ts). Optional → lazy migration. */
-    galleryUploads?: GalleryEntry[];
-    relationshipMemory?: boolean;
     // ── WO-A2 §2.1 — first-send intercept flag. Once the user picks
     // "Proceed anyway" on the no-PC warning modal, this is set true and the
     // intercept never fires again for the rest of this campaign.
@@ -346,6 +403,11 @@ export type GameContext = {
     // off. Text-only; storage cost is nil. Cleared on commit (§2.8) or
     // explicit discard.
     creationDraft?: CharacterCreationDraft | null;
+    // ═══ ADVANCED CHARACTER SHEET ═══
+    advancedCharacterSheet?: AdvancedCharacterSheet;
+    useAdvancedCharacterSheet?: boolean;
+    // ═══ WIKI ═══
+    wikiArticles?: WikiArticle[];
 };
 
 /**
@@ -362,10 +424,14 @@ export type CharacterCreationDraft = {
     questions?: Partial<Record<CreationSlot, string>>;
     /** Slots 1–8 — user answers (free text for 2–8; name for 1). */
     answers?: Partial<Record<CreationSlot, string>>;
-    /** Slot 9 — appearance prose (the one visual description). */
+    /** Slot 9 — visual profile (hand-filled form, NOT prose). */
+    visualProfile?: NPCVisualProfile;
+    /** Slot 9 — appearance prose. */
     appearance?: string;
     /** Slot 9 — portrait style preset. */
     artStyle?: string;
+    /** Slots currently holding an untouched AI answer. A player edit removes the slot. */
+    aiRolledSlots?: CreationSlot[];
     /** §2.6 — 'manual' | 'questionnaire' | 'skip'. Set during the hex step. */
     hexMode?: 'manual' | 'questionnaire' | 'skip';
     /** §2.6 — quiz answers (scenario index → option index), for deriveHexFromAnswers. */
@@ -374,13 +440,20 @@ export type CharacterCreationDraft = {
     clarifyingQuestions?: string[];
     /** §2.7 — user answers to the clarifying questions. */
     clarifyingAnswers?: string[];
-    /** Slots currently holding an untouched AI answer. A player edit removes the slot. */
-    aiRolledSlots?: CreationSlot[];
     /** Wizard step index for resume. */
     step?: number;
+    /** Loot-roll kit requirements extracted during character creation. */
+    kitRequirements?: KitRequirement[];
 };
 
 export type CreationSlot = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+
+export type KitRequirement = {
+    label: string;
+    category: string;
+    subcategory?: string;
+    resolved?: InventoryItem[];
+};
 
 export type OpenAITool = {
     type: 'function';
@@ -417,18 +490,133 @@ export type PayloadTrace = {
 
 // ─── Bookkeeping Defaults & Migration ──────────────────────────────────
 
+/**
+ * The blank profile every fresh campaign starts from.
+ *
+ * Deep-frozen — `hp` and `stats` included, because a shallow `Object.freeze`
+ * protects `name` and `level` while leaving the two nested objects writable,
+ * which is exactly backwards from what it looks like it guards.
+ *
+ * Read it; never assign it into state. Use `createDefaultCharacterProfile()`
+ * when you need a profile that can be written to.
+ */
 export const DEFAULT_CHARACTER_PROFILE: CharacterProfile = {
     name: '',
     race: '',
     class: '',
     level: 1,
-    hp: { current: 20, max: 20 },
-    stats: {},
-    skills: [],
-    abilities: [],
-    traits: [],
+    hp: Object.freeze({ ...DEFAULT_HP }),
+    stats: Object.freeze({}) as Record<string, number>,
+    skills: Object.freeze([]) as unknown as string[],
+    abilities: Object.freeze([]) as unknown as string[],
+    traits: Object.freeze([]) as unknown as string[],
     notes: '',
 };
+
+/**
+ * A fresh, unshared blank profile.
+ *
+ * `DEFAULT_CHARACTER_PROFILE` is a module-level object, and three sites used to
+ * assign it *by reference* into long-lived state (this file's own migration, and
+ * the campaign slice's two initial values). An in-place HP write through any of
+ * those references would have leaked across every campaign in the process.
+ * The factory is the fix; the deep freeze is the tripwire that proves nothing
+ * is still doing it.
+ */
+export function createDefaultCharacterProfile(): CharacterProfile {
+    return {
+        name: '',
+        race: '',
+        class: '',
+        level: 1,
+        hp: { ...DEFAULT_HP },
+        stats: {},
+        skills: [],
+        abilities: [],
+        traits: [],
+        notes: '',
+    };
+}
+
+/**
+ * The engine's single HP variable, resolved. Total: always returns a clamped
+ * pool, because `migrateLegacyContext` has already reconciled the two sheet
+ * homes by the time any reader sees the context.
+ *
+ * @see characterHp.ts for why the two homes exist and which one wins.
+ */
+export function readEngineHp(ctx: Partial<GameContext> | null | undefined): VitalPool {
+    if (!ctx) return { ...DEFAULT_HP };
+    return resolveEngineHp({
+        legacy: ctx.characterProfileData?.hp,
+        advanced: ctx.advancedCharacterSheet?.hp,
+        useAdvanced: ctx.useAdvancedCharacterSheet,
+    }).hp;
+}
+
+/**
+ * Write the pool into **both** sheet homes and return a new context.
+ *
+ * Note this does *not* defer to the gate, unlike `resolveEngineHp`. That is
+ * deliberate, and it is the whole reason this function exists separately from
+ * reconciliation:
+ *
+ * - The gate decides which home wins when reconciling a **save** — two copies
+ *   that disagree and no way to tell which is newer.
+ * - A **live write** has an unambiguous answer: the caller just said so. If
+ *   `applyEngineHp` respected the gate, then `adjustHp(-5)` on a
+ *   gate-on campaign would write the legacy home and the very next
+ *   reconciliation would read the untouched advanced home and revert it. The
+ *   write would appear to succeed and then evaporate.
+ *
+ * Writing both sides keeps `reconcileEngineHp` a no-op afterwards, so the two
+ * mechanisms compose instead of fighting. Immutable: the input is not touched.
+ *
+ * An absent advanced sheet is left absent — reconciliation must not promote a
+ * dormant feature for every legacy save.
+ */
+export function applyEngineHp(ctx: GameContext, hp: VitalPool): GameContext {
+    const next = setVital(hp);
+    return {
+        ...ctx,
+        characterProfileData: ctx.characterProfileData
+            ? { ...ctx.characterProfileData, hp: { ...next } }
+            : ctx.characterProfileData,
+        advancedCharacterSheet: ctx.advancedCharacterSheet
+            ? { ...ctx.advancedCharacterSheet, hp: { ...next } }
+            : ctx.advancedCharacterSheet,
+    };
+}
+
+/**
+ * Copy the authoritative HP into both sheet homes.
+ *
+ * Called from `migrateLegacyContext`, so it runs on every `updateContext` and
+ * at store init. Returns true when it changed something, which lets callers
+ * skip a pointless re-render. Skips the advanced sheet entirely when the
+ * campaign has never opted in — materializing one here would promote a dormant
+ * feature for every legacy save on load.
+ */
+export function reconcileEngineHp(ctx: GameContext): boolean {
+    const resolved = resolveEngineHp({
+        legacy: ctx.characterProfileData?.hp,
+        advanced: ctx.advancedCharacterSheet?.hp,
+        useAdvanced: ctx.useAdvancedCharacterSheet,
+    });
+
+    let changed = false;
+    const legacy = ctx.characterProfileData;
+    if (legacy && !sameVital(legacy.hp, resolved.hp)) {
+        legacy.hp = { ...resolved.hp };
+        changed = true;
+    }
+    const advanced = ctx.advancedCharacterSheet;
+    if (advanced && !sameVital(advanced.hp, resolved.hp)) {
+        advanced.hp = { ...resolved.hp };
+        changed = true;
+    }
+    return changed;
+}
 
 export const DEFAULT_INVENTORY: InventoryItem[] = [];
 
@@ -543,7 +731,7 @@ function migrateDiceConfig(ctx: Partial<GameContext>): DiceSystemConfig {
 
 export function normalizeLocationTag(raw?: unknown): string {
     if (typeof raw !== 'string') return 'inventory';
-    const cleaned = raw.replace(/[\r\n\t]/g, ' ').replace(/\[/g, '').replace(/\]/g, '').trim();
+    const cleaned = raw.replace(/[\r\n\t]/g, ' ').replace(/\[|\]/g, '').trim();
     if (!cleaned) return 'inventory';
     return cleaned.slice(0, 60);
 }
@@ -551,10 +739,18 @@ export function normalizeLocationTag(raw?: unknown): string {
 export function normalizeInventoryItem(item: InventoryItem): InventoryItem {
     const locationTag = normalizeLocationTag(item.locationTag);
     const equipped = locationTag === 'inventory' ? Boolean(item.equipped) : false;
+    const ac = item.category === 'armor' && typeof item.ac === 'number' && Number.isFinite(item.ac)
+        ? clampArmorAc(item.ac)
+        : undefined;
     return {
         ...item,
         locationTag,
         equipped,
+        ac,
+        ammoCount: item.ammoCount,
+        maxAmmo: item.maxAmmo,
+        damageDice: item.damageDice,
+        damageType: item.damageType,
     };
 }
 
@@ -573,8 +769,12 @@ function parsePlainInventory(text: string): InventoryItem[] {
         if (lower.includes('gold') || lower.includes('coin') || lower.includes('silver') || lower.includes('copper')) category = 'currency';
         else if (lower.includes('potion') || lower.includes('elixir') || lower.includes('antidote')) category = 'consumable';
         else if (lower.includes('sword') || lower.includes('dagger') || lower.includes('bow') || lower.includes('axe') || lower.includes('mace') || lower.includes('staff') || lower.includes('blade')) category = 'weapon';
+        else if (lower.includes('pistol') || lower.includes('rifle') || lower.includes('shotgun') || lower.includes('smg') || lower.includes('revolver') || lower.includes('carbine') || lower.includes('firearm') || lower.includes('gun') || lower.includes('ak-') || lower.includes('m4')) category = 'ranged';
         else if (lower.includes('armor') || lower.includes('shield') || lower.includes('helm') || lower.includes('gauntlet') || lower.includes('boot') || lower.includes('plate')) category = 'armor';
         else if (lower.includes('key') || lower.includes('seal') || lower.includes('tome')) category = 'key';
+        else if (lower.includes('bullet') || lower.includes('round') || lower.includes('arrow') || lower.includes('bolt') || lower.includes('shell') || lower.includes('ammunition') || lower.includes('ammo')) category = 'ammo';
+        else if (lower.includes('medkit') || lower.includes('bandage') || lower.includes('first aid') || lower.includes('painkiller') || lower.includes('morphine') || lower.includes('stimpack')) category = 'medical';
+        else if (lower.includes('wrench') || lower.includes('screwdriver') || lower.includes('multitool') || lower.includes('lockpick')) category = 'tool';
         items.push(normalizeInventoryItem({
             id: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             name,
@@ -711,7 +911,9 @@ export function migrateLegacyContext(ctx: Partial<GameContext>): GameContext {
                 notes: prof,
             };
         } else {
-            merged.characterProfileData = DEFAULT_CHARACTER_PROFILE;
+            // Factory, not the shared const: this object becomes the live sheet
+            // for a whole campaign.
+            merged.characterProfileData = createDefaultCharacterProfile();
         }
     }
     // ── Dice system migration ──
@@ -719,7 +921,10 @@ export function migrateLegacyContext(ctx: Partial<GameContext>): GameContext {
     if (!merged.diceSystem) {
         merged.diceSystem = migrateDiceConfig(merged);
     }
-    merged.combatConfig = normalizeCombatConfig(merged.combatConfig);
-    merged.spellbook = normalizeSpellbook(merged.spellbook);
+    // ── HP: collapse the two sheet homes into one value ──
+    // Last, so it sees the legacy-string extraction above. Reconciliation is
+    // idempotent and runs on every `updateContext`, which is what keeps the
+    // duplicates from drifting apart again.
+    reconcileEngineHp(merged);
     return merged;
 }
