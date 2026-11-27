@@ -1,33 +1,42 @@
-import type { ArchiveIndexEntry, GameContext, LoreChunk, DiceSystemConfig, DieType, InventoryProposal, NPCEntry } from '../../types';
-import { searchArchiveForTool } from '../archive-memory/archiveToolSearch';
-import { elementListLine, elementToolNotes, parseCombatArgs, signatureToolNotes, type ParsedCombatArgs } from '../combat/combatProposal';
-import { objectiveToolNotes } from '../combat/combatObjective';
-import { ABILITY_ONE_AT_A_TIME, PROPOSE_ABILITY_TOOL_RESULT, parseAbilityArgs, rejectionText } from '../combat/abilityProposalArgs';
-import { AUGMENT_IDS, EFFECT_IDS, FORM_IDS, elementsFor, normalizePreset } from '@narrative/engine';
-import type { AbilityLimits, ElementPresetId, GlyphAbility } from '@narrative/engine';
+import type { GameContext, LoreChunk, DiceSystemConfig, DieType, InventoryProposal, InventoryProposalPatch, ItemQuality, LocationEntry, FactionEntry, NPCEntry, QuestSuggestion, QuestRewards, QuestRewardItem, InventoryItemCategory } from '../../types';
+import { INVENTORY_PROPOSAL_KINDS, ARMOR_AC_MIN, ARMOR_AC_MAX, clampArmorAc, deriveArmorAc } from '../../types';
 import { searchLoreByQuery } from '../lore/loreRetriever';
+import { locationLine, searchLocationsByQuery } from '../location/locationSearch';
 import { uid } from '../../utils/uid';
+import { sanitizeModelSlug } from '../quest/questId';
 import { mapTier } from '../engine/diceTier';
 
 // ── Constants ─────────────────────────────────────────────────────────
 const MAX_NOTEBOOK_OPS = 5;
 const MAX_NOTEBOOK_NOTES = 50;
+/** One propose_inventory_change call may stage up to this many items at once. */
+const MAX_PROPOSALS_PER_CALL = 5;
 
 // ── Types ─────────────────────────────────────────────────────────────
 
 export type ToolContext = {
     loreChunks: LoreChunk[];
     notebook: GameContext['notebook'];
-    /** With both set, the lore tool also searches the archive of past scenes. */
-    campaignId?: string | null;
-    archiveIndex?: ArchiveIndexEntry[];
+    /** Structured place ledger — the second knowledge source `query_campaign_lore`
+     *  searches. Queried INDEPENDENTLY of the lore chunks (never gated on an
+     *  empty lore result). */
+    locationLedger?: LocationEntry[];
+    /** Structured faction ledger — optional third source. */
+    factionLedger?: FactionEntry[];
+    /** NPC ledger — optional fourth source. */
+    npcLedger?: NPCEntry[];
+    /** Optional source allowlist: 'lore' | 'locations' | 'npcs' | 'factions'.
+     *  Absent = all available sources. */
+    sources?: string[];
 };
-
-/** Starts with "No relevant lore" — the chat chip reads that prefix as a miss. */
-export const NO_LORE_RESULT = 'No relevant lore or archived scenes found.';
 
 export type LoreHandlerResult = {
     toolResult: string;
+};
+
+export type QuestHandlerResult = {
+    toolResult: string;
+    questSuggestion: QuestSuggestion;
 };
 
 export type NotebookHandlerResult = {
@@ -41,7 +50,11 @@ export type DiceHandlerResult = {
 
 export type ProposeInventoryHandlerResult = {
     toolResult: string;
-    proposal: InventoryProposal;
+    /** All proposals staged by this call (batch `items[]` or a single object). */
+    proposals: InventoryProposal[];
+    /** Compatibility alias for the first staged proposal. Undefined when the
+     *  call was rejected and nothing was staged. */
+    proposal?: InventoryProposal;
 };
 
 // ── Tool Definitions (JSON schemas for LLM tools array) ───────────────
@@ -51,10 +64,10 @@ const BASE_TOOLS = [
         type: 'function' as const,
         function: {
             name: 'query_campaign_lore',
-            description: 'Search the Game Master notes (lore, rules, characters, locations) and the archive of past scenes. To read a specific past scene, put its number in the query, e.g. "scene 598". Use the names and words the story itself used. Do NOT call this sequentially or spam it. If no relevant lore is found, immediately proceed with the narrative response. IMPORTANT: You MUST use the standard JSON tool call format. NEVER output raw XML <|DSML|> tags in your response text.',
+            description: 'Search the Game Master notes for specific lore, rules, characters, or locations. Do NOT call this sequentially or spam it. If no relevant lore is found, immediately proceed with the narrative response. IMPORTANT: You MUST use the standard JSON tool call format. NEVER output raw XML <|DSML|> tags in your response text.',
             parameters: {
                 type: 'object' as const,
-                properties: { query: { type: 'string' as const, description: 'The specific search query, or "scene <number>" to read that archived scene' } },
+                properties: { query: { type: 'string' as const, description: 'The specific search query' } },
                 required: ['query'],
             },
         },
@@ -122,353 +135,123 @@ const ROLL_DICE_TOOL = {
     }
 } as const;
 
-// The stock wording above names fixed dice (Combat→d20, Social→d6) and a fixed
-// category list. A campaign's dice system assigns each of its own categories a
-// die, and pool mode already rolls by that assignment; these are the three
-// passages the tool swaps so tool mode follows the same setup.
-const STOCK_DICE_LINE = "   - `dice`: use the die type appropriate to the category (e.g. Combat→d20, Social→d6, Perception→d6). Use `NdM` form (e.g. 2d6, 1d100). Optionally add `+N` or `-N` modifier.\n";
-const STOCK_CATEGORY_LINE = "   - `category`: one of Combat / Stealth / Social / Perception / Movement / Knowledge / Mundane (used for d20 tier mapping only)\n";
-const STOCK_NO_TIER_NOTE = "(non-d20 rolls without configured bands)";
-
-/** The campaign's categories that point at a real die, in configured order. */
-function configuredDiceCategories(sys: DiceSystemConfig | null | undefined): { name: string; die: DieType }[] {
-    if (!sys || !Array.isArray(sys.categories) || !Array.isArray(sys.dieTypes)) return [];
-    const out: { name: string; die: DieType }[] = [];
-    for (const cat of sys.categories) {
-        const die = sys.dieTypes.find(d => d.id === cat.dieTypeId);
-        const name = typeof cat.name === 'string' ? cat.name.trim() : '';
-        if (die && die.faces > 0 && name) out.push({ name, die });
-    }
-    return out;
-}
-
-/**
- * The roll_dice definition for a campaign. Without a dice system (or with one
- * that has no usable category) this is the stock definition, unchanged. With
- * one, the die guidance and the category list come from the campaign's setup.
- */
-export function buildRollDiceTool(diceSystem?: DiceSystemConfig | null): unknown {
-    const cats = configuredDiceCategories(diceSystem);
-    if (cats.length === 0) return ROLL_DICE_TOOL;
-
-    const faces = Array.from(new Set(cats.map(c => c.die.faces)));
-    const example = `1d${cats[0].die.faces}`;
-    const diceLine = faces.length === 1
-        ? `   - \`dice\`: this campaign rolls \`${example}\` for every category. Use \`NdM\` form. Optionally add \`+N\` or \`-N\` modifier.\n`
-        : `   - \`dice\`: use the die this campaign assigns to the action's category (${cats.map(c => `${c.name}→d${c.die.faces}`).join(', ')}). Use \`NdM\` form (e.g. ${example}). Optionally add \`+N\` or \`-N\` modifier.\n`;
-    const categoryLine = `   - \`category\`: one of ${cats.map(c => c.name).join(' / ')}\n`;
-
-    const description = ROLL_DICE_TOOL.function.description
-        .replace(STOCK_DICE_LINE, diceLine)
-        .replace(STOCK_CATEGORY_LINE, categoryLine)
-        .replace(STOCK_NO_TIER_NOTE, '(a die with no configured bands)');
-
-    return {
-        type: 'function' as const,
-        function: {
-            name: 'roll_dice',
-            description,
-            parameters: {
-                type: 'object' as const,
-                properties: {
-                    dice:     { type: 'string' as const, description: `Dice expression in NdM form, e.g. '${example}', optionally with '+N' or '-N' modifier. Use the die assigned to the action's category.` },
-                    reason:   ROLL_DICE_TOOL.function.parameters.properties.reason,
-                    category: { type: 'string' as const, enum: cats.map(c => c.name), description: "Skill category, as configured for this campaign" },
-                },
-                required: ['dice', 'reason'],
-            },
-        },
-    };
-}
-
-/**
- * The die to roll when the model names none: the die of the category it gave,
- * else the campaign's only die, else null (the caller keeps the legacy d20).
- */
-function defaultDiceFor(diceSystem: DiceSystemConfig | null | undefined, category: unknown): string | null {
-    const cats = configuredDiceCategories(diceSystem);
-    if (cats.length === 0) return null;
-    const wanted = typeof category === 'string' ? category.trim().toLowerCase() : '';
-    const match = wanted ? cats.find(c => c.name.toLowerCase() === wanted) : undefined;
-    if (match) return `1d${match.die.faces}`;
-    const faces = new Set(cats.map(c => c.die.faces));
-    return faces.size === 1 ? `1d${cats[0].die.faces}` : null;
-}
-
 import { normalizeLocationTag } from '../../types';
+
+const PROPOSE_INVENTORY_ITEM_SCHEMA = {
+    type: 'object' as const,
+    properties: {
+        name:            { type: 'string' as const, description: 'Item name. For modify, the name of the EXISTING item to find.' },
+        newName:         { type: 'string' as const, description: 'New name for modify (renames the found item). Ignored for other ops.' },
+        op:              { type: 'string' as const, enum: ['grant', 'remove', 'equip', 'relocate', 'modify'], description: "Operation. Default 'grant'. 'remove' takes qty copies out of a stack; 'modify' edits an existing item in place." },
+        kind:            { type: 'string' as const, enum: [...INVENTORY_PROPOSAL_KINDS], description: "Item kind. Default 'misc'." },
+        quality:         { type: 'string' as const, enum: ['common', 'uncommon', 'rare', 'epic', 'legendary'], description: "Rarity/quality tier. Default 'common'. Also drives armor AC when 'ac' is omitted." },
+        scalingStat:     { type: 'string' as const, enum: ['PWR', 'SPD', 'WIL'], description: "Scaling stat for weapons. Default 'PWR'." },
+        range:           { type: 'string' as const, enum: ['Close', 'Reach', 'Ranged'], description: "Weapon range. Default 'Close'." },
+        properties:      { type: 'array' as const, items: { type: 'string' as const }, description: 'Flavor tags, e.g. ["fire","heavy"].' },
+        equip:           { type: 'boolean' as const, description: 'Equip on confirm (weapons/armor). Default false.' },
+        description:     { type: 'string' as const, description: 'Short flavor text.' },
+        qty:             { type: 'number' as const, description: "Stack count (>= 1). grant: copies to add; remove: copies to take out of the stack (default 1, stack is deleted at 0); modify: the new absolute quantity. For ammo this is the number of identical packs/boxes, NOT the rounds per pack — use ammoCount/maxAmmo for that." },
+        ac:              { type: 'number' as const, description: `Armor AC bonus, ${ARMOR_AC_MIN}..${ARMOR_AC_MAX}. Only for kind 'armor'. Omit to derive it from quality. Ignored for non-armor.` },
+        fromLocationTag: { type: 'string' as const, description: 'Source location tag for relocate/remove/modify lookup (e.g. "player base").' },
+        locationTag:     { type: 'string' as const, description: 'Destination/target location tag (e.g. "inventory", "player base"). Default "inventory".' },
+        ammoCount:       { type: 'number' as const, description: "Rounds in ONE pack/magazine. Only for kind 'weapon', 'ranged', or 'ammo'. For ammo packs this is rounds remaining in the pack." },
+        maxAmmo:         { type: 'number' as const, description: "Magazine/pack capacity. Only for kind 'weapon', 'ranged', or 'ammo'. For ammo packs this is the total rounds the pack started with." },
+        damageDice:      { type: 'string' as const, description: "Damage dice, e.g. '2d6'. Only for kind 'weapon', 'ranged', or 'ammo'." },
+        damageType:      { type: 'string' as const, description: "Damage type, e.g. 'ballistic'. Only for kind 'weapon', 'ranged', or 'ammo'." },
+        ammoType:        { type: 'string' as const, description: "Caliber, e.g. '9mm'. Only for kind 'weapon', 'ranged', or 'ammo'." },
+    },
+} as const;
 
 const PROPOSE_INVENTORY_TOOL = {
     type: 'function' as const,
     function: {
         name: 'propose_inventory_change',
         description:
-            "Propose adding, removing, equipping, or relocating an item in the player's inventory when the fiction materially changes their gear (loot found, a weapon gifted/bought/broken, gear stashed at base or retrieved). This only *proposes* — the player must confirm before anything changes. Supply bounded labels ONLY; the engine sets all numbers (damage dice, bonus, AC). NEVER output damageDice, bonus, hp, or AC. Default quality to 'common'. Default location tag to 'inventory'.",
+            "Propose adding, removing, equipping, relocating, or MODIFYING item(s) in the player's inventory when the fiction materially changes their gear (loot found, a weapon gifted/bought/broken, armor repaired/upgraded, gear stashed at base or retrieved). This only proposes -- the player must confirm before anything changes. Supply EITHER the top-level fields for ONE item (which needs a top-level `name`) OR an `items` array for up to 5 at once; every entry needs its own non-empty `name` and an `op`. " +
+            "Operations: grant (add qty copies, default 1), remove (take qty copies OUT of a stack, default 1; the stack is deleted when it reaches 0), equip, relocate (fromLocationTag -> locationTag), modify (edit an existing item in place — supply only the fields that change, e.g. newName, ac, qty, kind, quality, equip, description, locationTag). For modify, `name` identifies the item to find; `newName` renames it. " +
+            "Armor items carry an `ac` bonus (0..20) that feeds the character sheet's AC while equipped. You MAY supply `ac` for kind 'armor'; when omitted the engine derives it from `quality` (common 1, uncommon 2, rare 3, epic 4, legendary 5). Never output AC for non-armor. The engine owns HP and weapon bonuses -- never output those. You MAY supply qty, damageDice, damageType, ammoCount, maxAmmo, and ammoType ONLY when kind is 'weapon', 'ranged', or 'ammo' (leave them out otherwise). Default quality to 'common'. Default location tag to 'inventory'. For kind 'ammo', `qty` is the number of packs/boxes in the stack while `ammoCount`/`maxAmmo` track rounds per pack — do not put the round count into `qty`. " +
+            "Entries with no name, or an op outside grant/remove/equip/relocate/modify, are REJECTED and listed back to you -- if the result reports status 'rejected' or lists 'rejected' entries, call again with the corrected shape, and do NOT narrate the dropped items as acquired. Never narrate a change as done unless this call reports status 'staged' with count > 0; the player confirms it separately. Do NOT use this to re-add items the player already received or claimed from roll_loot -- those are granted directly with their tags. Use it only for fiction-driven changes outside loot drops (purchased, gifted, broken, upgraded, stashed). You may also call this tool multiple times in one turn.",
         parameters: {
             type: 'object' as const,
             properties: {
-                name:            { type: 'string' as const, description: 'Item name.' },
-                op:              { type: 'string' as const, enum: ['grant', 'remove', 'equip', 'relocate'], description: "Operation. Default 'grant'." },
-                kind:            { type: 'string' as const, enum: ['weapon', 'armor', 'consumable', 'misc'], description: "Item kind. Default 'misc'." },
-                quality:         { type: 'string' as const, enum: ['common', 'uncommon', 'rare', 'epic', 'legendary'], description: "Rarity/quality tier. Default 'common'." },
-                scalingStat:     { type: 'string' as const, enum: ['STR', 'DEX', 'INT', 'WIS', 'CHA'], description: "Ability a weapon scales with. Default 'STR'." },
-                range:           { type: 'string' as const, enum: ['Close', 'Reach', 'Ranged'], description: "Weapon range. Default 'Close'." },
-                properties:      { type: 'array' as const, items: { type: 'string' as const }, description: 'Flavor tags, e.g. ["fire","heavy"].' },
-                equip:           { type: 'boolean' as const, description: 'Equip on confirm (weapons/armor). Default false.' },
-                description:     { type: 'string' as const, description: 'Short flavor text.' },
-                fromLocationTag: { type: 'string' as const, description: 'Source location tag for relocate op (e.g. "player base").' },
-                locationTag:     { type: 'string' as const, description: 'Destination/target location tag (e.g. "inventory", "player base"). Default "inventory".' },
+                name:            PROPOSE_INVENTORY_ITEM_SCHEMA.properties.name,
+                newName:         PROPOSE_INVENTORY_ITEM_SCHEMA.properties.newName,
+                op:              PROPOSE_INVENTORY_ITEM_SCHEMA.properties.op,
+                kind:            PROPOSE_INVENTORY_ITEM_SCHEMA.properties.kind,
+                quality:         PROPOSE_INVENTORY_ITEM_SCHEMA.properties.quality,
+                scalingStat:     PROPOSE_INVENTORY_ITEM_SCHEMA.properties.scalingStat,
+                range:           PROPOSE_INVENTORY_ITEM_SCHEMA.properties.range,
+                properties:      PROPOSE_INVENTORY_ITEM_SCHEMA.properties.properties,
+                equip:           PROPOSE_INVENTORY_ITEM_SCHEMA.properties.equip,
+                description:     PROPOSE_INVENTORY_ITEM_SCHEMA.properties.description,
+                qty:             PROPOSE_INVENTORY_ITEM_SCHEMA.properties.qty,
+                ac:              PROPOSE_INVENTORY_ITEM_SCHEMA.properties.ac,
+                fromLocationTag: PROPOSE_INVENTORY_ITEM_SCHEMA.properties.fromLocationTag,
+                locationTag:     PROPOSE_INVENTORY_ITEM_SCHEMA.properties.locationTag,
+                ammoCount:       PROPOSE_INVENTORY_ITEM_SCHEMA.properties.ammoCount,
+                maxAmmo:         PROPOSE_INVENTORY_ITEM_SCHEMA.properties.maxAmmo,
+                damageDice:      PROPOSE_INVENTORY_ITEM_SCHEMA.properties.damageDice,
+                damageType:      PROPOSE_INVENTORY_ITEM_SCHEMA.properties.damageType,
+                ammoType:        PROPOSE_INVENTORY_ITEM_SCHEMA.properties.ammoType,
+                items: {
+                    type: 'array' as const,
+                    items: PROPOSE_INVENTORY_ITEM_SCHEMA,
+                    description: 'Propose multiple items in one call (max 5). Use instead of the top-level fields.',
+                    maxItems: MAX_PROPOSALS_PER_CALL,
+                },
             },
-            required: ['name'],
         },
     },
 } as const;
 
-const START_COMBAT_TOOL = {
+const CREATE_QUEST_TOOL = {
     type: 'function' as const,
     function: {
-        name: 'start_combat',
+        name: 'create_quest',
         description:
-            "Hand a fight to the game engine. Call this when hostile action against or by the player's party is about to be resolved by force. " +
-            "Do NOT call it for threats, tension, intimidation, arguments, remembered or off-screen fights, or friendly sparring mentioned in passing. " +
-            "Never include the player character in combatants. Never supply numbers (HP, damage, AC, bonuses): the engine sets them from the tier. " +
-            "Do not use roll_dice to resolve a fight while this tool is available; call start_combat instead. " +
-            "After calling, do not narrate any attack, hit, miss, wound or outcome; the player confirms and the engine resolves the fight.",
+            "Record a new quest in real time as it arises in the fiction -- an NPC request, a discovered objective, a bounty. This only suggests -- the player approves before the quest is committed. Supply title (required), optional idSlug, description, giver, objectives (list of short goal strings), and rewards (xp / items list).",
         parameters: {
             type: 'object' as const,
             properties: {
-                combatants: {
-                    type: 'array' as const,
-                    minItems: 1,
-                    maxItems: 12,
-                    description: 'Everyone besides the player character who takes part. Repeat a name for identical foes ("Bandit", "Bandit").',
-                    items: {
-                        type: 'object' as const,
-                        properties: {
-                            name: { type: 'string' as const, description: 'Short display name.' },
-                            side: { type: 'string' as const, enum: ['enemy', 'ally', 'neutral'], description: "Default 'enemy'." },
-                            tier: { type: 'string' as const, enum: ['minion', 'grunt', 'elite', 'boss', 'legendary'], description: "Threat level. Default 'grunt'." },
-                            archetype: { type: 'string' as const, enum: ['bulwark', 'assassin', 'caster', 'skirmisher', 'brute'], description: 'Optional fighting style.' },
-                            species: { type: 'string' as const, description: 'Optional species or kind, e.g. "wolf".' },
-                            npcName: { type: 'string' as const, description: 'Exact name of a known NPC this combatant is, if any.' },
-                            look: { type: 'string' as const, description: 'Optional short description.' },
-                            manner: { type: 'string' as const, description: 'Optional, two or three words: how this one talks and carries itself in a fight, e.g. "sneering, overconfident".' },
-                            speech: { type: 'string' as const, enum: ['speaks', 'sounds', 'silent'], description: 'Can this creature speak words? speaks: people and anything that talks. sounds: animals and beasts that only growl, bark or shriek. silent: mindless or mechanical things (constructs, oozes, drones). Default is guessed from the name.' },
-                            attack: { type: 'string' as const, enum: ['melee', 'ranged'], description: 'Optional. How it fights: melee or ranged.' },
-                            tactic: {
-                                type: 'string' as const,
-                                enum: ['aggressive', 'skirmisher', 'guard', 'hunter', 'coward', 'berserker', 'support'],
-                                description: 'Optional. How it behaves in the fight; default is guessed from its style.\n' +
-                                    'aggressive: closes in and hits the most valuable target it can reach.\n' +
-                                    'skirmisher: keeps its distance, uses cover, strikes and moves away.\n' +
-                                    'guard: stays beside its leader and drives off whoever threatens it.\n' +
-                                    'hunter: goes for the weakest or most isolated foe.\n' +
-                                    'coward: fights from behind others and runs when hurt.\n' +
-                                    'berserker: ignores danger, always the hardest hit, never backs off.\n' +
-                                    'support: heals, shields and helps allies first, attacks when nothing needs doing.',
-                            },
-                            officer: {
-                                type: 'boolean' as const,
-                                description: 'Optional. true for a named leader, captain or veteran who fights like themselves: each round the story AI gives them an order and a spoken line. Elites, bosses and known NPCs are officers by default; false makes one a plain fighter.',
-                            },
-                            signature: {
-                                type: 'object' as const,
-                                description: 'Optional. One signature move for a grunt, elite, boss or legendary unit, built from glyphs; the engine prices it and trims it to the tier budget (an elite affords about two cost points, e.g. touch + damage + slow) and says how.\n' +
-                                    'form: touch, projectile, self, line, cone, burst or dash. effects: damage, heal, shield, push, pull, stun, slow, haste, drain or summon. augments: amplify, widen, extend, pierce, split or quicken. Example: {"name":"Iron Rain","form":"projectile","effects":["damage","slow"]}.',
-                                properties: {
-                                    name: { type: 'string' as const, description: 'Short name of the move.' },
-                                    form: { type: 'string' as const, enum: ['touch', 'projectile', 'self', 'line', 'cone', 'burst', 'dash'] },
-                                    augments: { type: 'array' as const, items: { type: 'string' as const, enum: ['amplify', 'widen', 'extend', 'pierce', 'split', 'quicken'] }, description: 'Optional augments on the form.' },
-                                    effects: { type: 'array' as const, items: { type: 'string' as const, enum: ['damage', 'heal', 'shield', 'push', 'pull', 'stun', 'slow', 'haste', 'drain', 'summon'] } },
-                                    damageType: { type: 'string' as const, description: 'Optional, e.g. "fire".' },
-                                },
-                                required: ['name', 'form', 'effects'],
-                            },
-                            weak: { type: 'array' as const, items: { type: 'string' as const }, description: 'Optional. Elements it is weak to (they hurt it more), from the element list.' },
-                            resist: { type: 'array' as const, items: { type: 'string' as const }, description: 'Optional. Elements it resists (they hurt it less), from the element list.' },
-                            immune: { type: 'array' as const, items: { type: 'string' as const }, description: 'Optional. Elements that cannot hurt it at all, from the element list. Use sparingly.' },
-                            mindless: { type: 'boolean' as const, description: 'Optional. true for a construct, undead, machine or other thing without a mind; false for one that has a mind despite its kind. Default is guessed from species.' },
-                            element: { type: 'string' as const, description: 'Optional. For a caster: the one element its spells carry, from the element list.' },
-                        },
-                        required: ['name'],
-                    },
-                },
-                map: {
+                title:        { type: 'string' as const, description: 'Quest title (required).' },
+                idSlug:       { type: 'string' as const, description: "Permanent id: 2-4 lowercase ENGLISH words joined by hyphens, naming the quest's pressure. Becomes the quest id and is quoted back later, so keep it unique and stable. Example: \"debt-collector-sent\". Do not use the title's own words verbatim if they are not English." },
+                description:  { type: 'string' as const, description: 'Short description of the quest.' },
+                giver:        { type: 'string' as const, description: 'Who gives the quest.' },
+                sceneId:      { type: 'string' as const, description: 'Current scene id, if known.' },
+                rationale:    { type: 'string' as const, description: 'Why this quest arises now.' },
+                objectives:   { type: 'array' as const, items: { type: 'string' as const }, description: 'Objective/task strings (order matters).' },
+                isSideQuest:  { type: 'boolean' as const, description: 'True for a side/optional quest.' },
+                rewards: {
                     type: 'object' as const,
-                    description: 'Where the fight happens. Choose the closest area type; the engine builds the map. Name what the obstacles are in labels. Do not describe positions, sizes or layout.',
                     properties: {
-                        area: {
-                            type: 'string' as const,
-                            enum: ['open', 'scattered', 'room', 'rows', 'corridors', 'cavern', 'street', 'ledge', 'ruins', 'wetland'],
-                            description:
-                                'open: field, plaza, rooftop, arena. scattered: forest, graveyard, junkyard. room: tavern, hall, nightclub, throne room. ' +
-                                'rows: warehouse, server room, library, market. corridors: ship, dungeon, sewer, bunker. cavern: cave, mine, grotto. ' +
-                                'street: alley, road, canal side. ledge: mountain pass, rampart, bridge, catwalk. ruins: ruined town, collapsed temple, wreck. ' +
-                                'wetland: swamp, flooded cave, shoreline, ford.',
-                        },
-                        density: { type: 'string' as const, enum: ['sparse', 'normal', 'dense'], description: "Optional. How cluttered the place is. Default 'normal'." },
-                        hazard: { type: 'string' as const, enum: ['none', 'fire', 'deep_water', 'electric', 'toxic', 'pit'], description: "Optional. Default 'none'." },
-                        labels: {
-                            type: 'object' as const,
-                            description: 'Optional short names, a few words each, e.g. {"cover":"tombstones","difficult":"mud"}.',
-                            properties: {
-                                wall: { type: 'string' as const },
-                                cover: { type: 'string' as const },
-                                difficult: { type: 'string' as const },
-                                hazard: { type: 'string' as const },
-                            },
-                        },
-                        place: { type: 'string' as const, description: 'Optional, a few words, e.g. "server room", "forest road".' },
-                    },
-                },
-                objective: {
-                    type: 'object' as const,
-                    description: 'Optional. What the fight is about; default is a plain rout (beat everyone). The engine checks it, sets all positions and numbers, and may adjust it; the tool result says how. Never give coordinates.\n' +
-                        'win rout: plain fight to the finish. defeat_leader: a clear leader whose fall breaks the rest (name it in leader). ' +
-                        'survive: an ambush or siege the party cannot simply win; hold out for rounds (2 to 8). ' +
-                        'escape: the party must get away through an exit (a chase, a collapsing place, hopeless odds); everyone true needs the whole party out. ' +
-                        'protect: someone must be kept alive (name them in ward, as an ally); give rounds to hold out, or pair it with another win in with. ' +
-                        'seize: take and hold a marked position (a gate, a lever, a bridgehead).',
-                    properties: {
-                        win: { type: 'string' as const, enum: ['rout', 'defeat_leader', 'survive', 'escape', 'protect', 'seize'] },
-                        with: { type: 'string' as const, enum: ['rout', 'defeat_leader', 'survive', 'escape', 'seize'], description: 'protect only: the win that must also be met while the ward lives.' },
-                        leader: { type: 'string' as const, description: 'Name of the enemy leader, as in combatants.' },
-                        ward: { type: 'string' as const, description: 'Name of the ally to protect. If not in combatants, it is added as a weak ally.' },
-                        rounds: { type: 'integer' as const, description: 'survive or protect: rounds to hold out.' },
-                        everyone: { type: 'boolean' as const, description: 'escape: every party member must leave.' },
-                        lose: {
+                        xp:    { type: 'number' as const, description: 'XP reward, if any.' },
+                        items: {
                             type: 'array' as const,
-                            items: { type: 'string' as const, enum: ['pc_falls', 'round_limit', 'leader_escapes'] },
-                            description: 'Extra ways to lose. pc_falls: the player character going down ends the fight even if allies stand. round_limit: time runs out (give roundLimit). leader_escapes: the leader gets away (a chase).',
+                            items: {
+                                type: 'object' as const,
+                                properties: {
+                                    name:     { type: 'string' as const },
+                                    qty:      { type: 'number' as const },
+                                    category: { type: 'string' as const, enum: ['weapon','armor','consumable','misc'] as const },
+                                },
+                                required: ['name'],
+                            },
                         },
-                        roundLimit: { type: 'integer' as const, description: 'Rounds before time runs out (3 to 15).' },
-                        side: { type: 'string' as const, enum: ['within_rounds', 'no_one_falls', 'save_bystander', 'reach_tile'], description: 'Optional bonus aim; it never changes win or lose. save_bystander needs bystander, a neutral unit. reach_tile marks a spot (a chest).' },
-                        sideRounds: { type: 'integer' as const, description: 'within_rounds: the round count.' },
-                        bystander: { type: 'string' as const, description: 'Name of a neutral to save. If not in combatants, it is added as a neutral.' },
-                        reinforcements: { type: 'string' as const, enum: ['none', 'some', 'many'], description: 'More enemies arriving mid-fight, warned a round ahead. Not for rout. Default none.' },
+                        note: { type: 'string' as const, description: 'Free-text reward note.' },
                     },
-                    required: ['win'],
                 },
-                reason: { type: 'string' as const, description: 'One line shown to the player, e.g. "The bandits rush you from the treeline."' },
             },
-            required: ['combatants', 'reason'],
+            required: ['title'],
         },
     },
 } as const;
 
-export const START_COMBAT_TOOL_RESULT =
-    'Combat has been proposed to the player and will be resolved by the game engine. Write at most three sentences that bring the scene to the instant violence begins. Do not describe any attack, hit, miss, wound or outcome. Then stop.';
-
-const GLYPH_GUIDE =
-    'Forms: touch (an adjacent target), projectile (one target at range), self (the user), line, cone, burst (an area at range), dash (the user charges and strikes), ' +
-    'sigil (a trap on a square that goes off on the first foe to enter), mantle (an aura around the user for a few rounds, striking units that start a turn in it), ' +
-    'chain (hits one target, then jumps to nearby ones, weaker each jump), wall (raises a short line of barrier squares that lash foes beside them).\n' +
-    'Effects: damage, heal, shield, push, pull, stun, slow, haste, blink, swap, barrier, drain, summon, ' +
-    'snare (the target cannot move), dispel (strips harmful conditions from a friend or helpful ones from a foe), leap (the user jumps to a square over whatever lies between), ' +
-    'gravity (drags everyone in the area toward its centre), fear (the target may not come closer to the user on its next turn), decay (lowers maximum HP for the fight), ' +
-    'vanish (the user cannot be targeted until its next turn), rewind (the user returns to its place, HP and conditions from the start of its last turn).\n' +
-    'Augments: amplify, widen, extend, pierce, split, quicken, dampen (weaker and cheaper), sustain (lasts longer), delay (goes off at the start of the user\'s next turn, stronger).';
-
-const PROPOSE_ABILITY_TOOL = {
-    type: 'function' as const,
-    function: {
-        name: 'propose_ability',
-        description:
-            "Offer the player character a new combat ability when the story grants them a power, spell, technique or device. " +
-            "The ability is built from glyphs: exactly one form (how it is delivered), one to four effects (what it does, applied in order), and optional augments. " +
-            "Never supply numbers (damage, range, cost, duration): the game engine sets all of them. " +
-            "The player decides whether the ability enters their spellbook. If the call is refused, the result lists the reasons; fix them and call again, or continue in narration.",
-        parameters: {
-            type: 'object' as const,
-            properties: {
-                name: { type: 'string' as const, description: 'Short name, at most 40 characters.' },
-                description: { type: 'string' as const, description: 'One or two sentences of flavour. No numbers.' },
-                damageType: { type: 'string' as const, description: 'One word such as fire, frost, lightning, psychic, physical. Optional.' },
-                form: { type: 'string' as const, enum: [...FORM_IDS], description: 'self only carries effects on the user (heal, shield, haste, blink, leap, dispel, vanish, rewind). barrier and summon must be the only effect.\n' + GLYPH_GUIDE },
-                formAugments: { type: 'array' as const, items: { type: 'string' as const, enum: [...AUGMENT_IDS] } },
-                effects: {
-                    type: 'array' as const,
-                    minItems: 1,
-                    maxItems: 4,
-                    items: {
-                        type: 'object' as const,
-                        properties: {
-                            effect: { type: 'string' as const, enum: [...EFFECT_IDS] },
-                            augments: { type: 'array' as const, items: { type: 'string' as const, enum: [...AUGMENT_IDS] } },
-                        },
-                        required: ['effect'],
-                    },
-                },
-            },
-            required: ['name', 'form', 'effects'],
-        },
-    },
-} as const;
-
-export type ProposeAbilityHandlerResult = {
-    toolResult: string;
-    ability?: GlyphAbility;
-};
-
-export function handleProposeAbilityTool(toolArguments: string, limits: AbilityLimits, alreadyProposed = false): ProposeAbilityHandlerResult {
-    if (alreadyProposed) return { toolResult: ABILITY_ONE_AT_A_TIME };
-    const parsed = parseAbilityArgs(toolArguments, limits);
-    if (!parsed.ok) return { toolResult: rejectionText(parsed.reasons) };
-    return { toolResult: PROPOSE_ABILITY_TOOL_RESULT, ability: parsed.ability };
-}
-
-let presetSource: () => ElementPresetId = () => 'all';
-
-export function setElementPresetSource(source: (() => ElementPresetId) | null): void {
-    presetSource = source ?? (() => 'all');
-}
-
-export function activeToolElementPreset(): ElementPresetId {
-    try {
-        return normalizePreset(presetSource());
-    } catch {
-        return 'all';
-    }
-}
-
-export function buildStartCombatTool(preset: ElementPresetId): unknown {
-    return {
-        ...START_COMBAT_TOOL,
-        function: {
-            ...START_COMBAT_TOOL.function,
-            description: `${START_COMBAT_TOOL.function.description}\n${elementListLine(preset)}`,
-        },
-    };
-}
-
-export function buildProposeAbilityTool(preset: ElementPresetId): unknown {
-    const fn = PROPOSE_ABILITY_TOOL.function;
-    return {
-        ...PROPOSE_ABILITY_TOOL,
-        function: {
-            ...fn,
-            parameters: {
-                ...fn.parameters,
-                properties: {
-                    ...fn.parameters.properties,
-                    element: {
-                        type: 'string' as const,
-                        enum: [...elementsFor(preset)],
-                        description: 'Optional. One element that sets the damage type and adds a small extra effect when the ability lands. Leave it out for an ability without one.',
-                    },
-                },
-            },
-        },
-    };
-}
-
-export function getToolDefinitions(opts: { allowDiceTool: boolean; allowCombatTool?: boolean; allowAbilityTool?: boolean; diceSystem?: DiceSystemConfig | null; elementPreset?: ElementPresetId }): unknown[] {
+export function getToolDefinitions(opts: { allowDiceTool: boolean }): unknown[] {
     const tools: unknown[] = [...BASE_TOOLS];
-    if (opts.allowDiceTool) tools.push(buildRollDiceTool(opts.diceSystem));
+    if (opts.allowDiceTool) tools.push(ROLL_DICE_TOOL);
     // propose_inventory_change is combat-independent — always offered.
     tools.push(PROPOSE_INVENTORY_TOOL);
-    const preset = opts.allowCombatTool || opts.allowAbilityTool ? normalizePreset(opts.elementPreset ?? activeToolElementPreset()) : 'all';
-    if (opts.allowCombatTool) tools.push(buildStartCombatTool(preset));
-    if (opts.allowAbilityTool) tools.push(buildProposeAbilityTool(preset));
+    tools.push(CREATE_QUEST_TOOL);
     return tools;
 }
 
@@ -476,28 +259,106 @@ export const TOOL_DEFINITIONS = BASE_TOOLS;
 
 // ── Handlers ──────────────────────────────────────────────────────────
 
+const MAX_LEDGER_PLACES_PER_TOOL = 4;
+
+/** Cheap independent name/alias match for faction + NPC ledgers. */
+function matchLedger<T extends { name: string; aliases?: string }>(
+    rows: readonly T[],
+    query: string,
+    cap: number,
+): T[] {
+    const q = query.toLowerCase().trim();
+    if (!q) return [];
+    const terms = new Set(q.split(/\s+/).filter(t => t.length > 2));
+    const scored: { row: T; score: number }[] = [];
+    for (const row of rows) {
+        const name = row.name.toLowerCase();
+        const aliases = (row.aliases ?? '').toLowerCase();
+        let score = 0;
+        if (name.includes(q) || q.includes(name)) score += 3;
+        for (const term of terms) {
+            if (name.includes(term)) score += 2;
+            else if (aliases.includes(term)) score += 1;
+        }
+        if (score > 0) scored.push({ row, score });
+    }
+    return scored.sort((a, b) => b.score - a.score).slice(0, cap).map(s => s.row);
+}
+
 /**
  * Handles `query_campaign_lore` tool calls.
- * Returns the tool result string only — caller handles payload/message dispatch.
+ *
+ * Queries MULTIPLE knowledge sources INDEPENDENTLY rather than falling through
+ * to the ledgers only when lore came back empty: the shipped locale chunks are
+ * English while ledger entries are commonly not, so a lore hit says nothing
+ * about whether a place/faction/NPC is recorded. Gating a ledger on an empty
+ * lore result is what suppressed the row that actually held the answer.
+ * `sources` (optional allowlist) lets a caller narrow the search.
  */
-export async function handleLoreTool(
+export function handleLoreTool(
     toolArguments: string,
     ctx: ToolContext
-): Promise<LoreHandlerResult> {
+): LoreHandlerResult {
     let query = '';
-    try { query = JSON.parse(toolArguments).query || ''; } catch { /* Ignore */ }
-
-    let toolResult = NO_LORE_RESULT;
-    if (query) {
-        const found = searchLoreByQuery(ctx.loreChunks, query);
-        const lore = found.map(c => `### ${c.header}\n${c.content}`).join('\n\n');
-        // The archive half must never sink the lore half: a failed fetch is just no scenes.
-        const archive = await searchArchiveForTool(ctx.campaignId, ctx.archiveIndex, query).catch(() => '');
-        const parts = [lore, archive].filter(Boolean);
-        if (parts.length > 0) toolResult = parts.join('\n\n');
+    let sources: string[] | undefined;
+    try {
+        const parsed = JSON.parse(toolArguments);
+        query = typeof parsed?.query === 'string' ? parsed.query : '';
+        if (Array.isArray(parsed?.sources)) {
+            sources = parsed.sources.filter((s: unknown): s is string => typeof s === 'string');
+        }
+    } catch {
+        // Malformed JSON (e.g. duplicate tool calls concatenated). Fall back to
+        // regex extraction of the first "query" value.
+        const match = toolArguments.match(/"query"\s*:\s*"([^"]+)"/);
+        if (match) query = match[1];
     }
 
-    return { toolResult };
+    const sections: string[] = [];
+    const wants = (name: string) => !sources || sources.length === 0 || sources.includes(name);
+
+    if (query) {
+        if (wants('lore')) {
+            const found = searchLoreByQuery(ctx.loreChunks, query);
+            if (found.length > 0) {
+                sections.push(found.map(c => `### ${c.header}\n${c.content}`).join('\n\n'));
+            }
+        }
+
+        if (wants('locations')) {
+            const ledger = ctx.locationLedger ?? [];
+            const places = searchLocationsByQuery(ledger, query, MAX_LEDGER_PLACES_PER_TOOL);
+            if (places.length > 0) {
+                const body = places.map(place => {
+                    const details = locationLine(place, ledger);
+                    return `### ${place.name}\n${details || '(no description recorded)'}`;
+                }).join('\n\n');
+                sections.push(`[LOCATION LEDGER — matches]\n${body}\n[END LOCATION LEDGER]`);
+            }
+        }
+
+        if (wants('factions') && ctx.factionLedger?.length) {
+            const hits = matchLedger(ctx.factionLedger, query, MAX_LEDGER_PLACES_PER_TOOL);
+            if (hits.length > 0) {
+                const body = hits.map(f =>
+                    `### ${f.name}\n${[f.description, f.storyRelevance, f.goals?.short, f.headquarters].filter(Boolean).join(' · ') || '(no description recorded)'}`
+                ).join('\n\n');
+                sections.push(`[FACTION LEDGER — matches]\n${body}\n[END FACTION LEDGER]`);
+            }
+        }
+
+        if (wants('npcs') && ctx.npcLedger?.length) {
+            const hits = matchLedger(ctx.npcLedger, query, MAX_LEDGER_PLACES_PER_TOOL);
+            if (hits.length > 0) {
+                const body = hits.map(n =>
+                    `### ${n.name}\n${[n.faction, n.disposition, n.storyRelevance, n.goals].filter(Boolean).join(' · ') || '(no description recorded)'}`
+                ).join('\n\n');
+                sections.push(`[NPC LEDGER — matches]\n${body}\n[END NPC LEDGER]`);
+            }
+        }
+    }
+
+    return { toolResult: sections.length > 0 ? sections.join('\n\n') : 'No relevant lore found.' };
 }
 
 /**
@@ -534,28 +395,30 @@ export function handleNotebookTool(
     return { toolResult, updatedNotebook: currentNotebook };
 }
 
-const VALID_OPS = new Set<string>(['grant', 'remove', 'equip', 'relocate']);
-const VALID_KINDS = new Set<string>(['weapon', 'armor', 'consumable', 'misc']);
+const VALID_OPS = new Set<string>(['grant', 'remove', 'equip', 'relocate', 'modify']);
+const VALID_KINDS = new Set<string>(INVENTORY_PROPOSAL_KINDS);
 const VALID_QUALITIES = new Set<string>(['common', 'uncommon', 'rare', 'epic', 'legendary']);
-const VALID_SCALING_STATS = new Set<string>(['STR', 'DEX', 'INT', 'WIS', 'CHA']);
+const VALID_SCALING_STATS = new Set<string>(['PWR', 'SPD', 'WIL']);
 const VALID_RANGES = new Set<string>(['Close', 'Reach', 'Ranged']);
 
-/**
- * Handles `propose_inventory_change` tool calls. Pure parsing + clamping — no LLM
- * call, no mutation. Returns a normalized {@link InventoryProposal} for the caller
- * to stage for user confirmation (the player must confirm before the delta applies).
- * Numeric weapon/armor stats (damageDice, bonus, AC) are intentionally NOT parsed —
- * the engine (Phase 7) owns all numbers; the GM only supplies bounded labels.
- */
-export function handleProposeInventoryTool(
-    toolArguments: string
-): ProposeInventoryHandlerResult {
-    let args: Record<string, unknown> = {};
-    try { args = JSON.parse(toolArguments); } catch { /* ignore */ }
+type ProposalParse =
+    | { ok: true; proposal: InventoryProposal }
+    | { ok: false; reason: string };
 
-    const name = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : 'Unknown Item';
+/** Parse one proposal entry. Returns a reason on rejection rather than null,
+ *  because the model can only correct itself if the tool tells it which field
+ *  was wrong — a silent drop is indistinguishable from a staged proposal. */
+function parseProposalArgs(raw: unknown): ProposalParse {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'not an object' };
+    const args = raw as Record<string, unknown>;
 
-    const rawOp = typeof args.op === 'string' ? args.op : '';
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    if (!name) return { ok: false, reason: 'missing "name"' };
+
+    const rawOp = typeof args.op === 'string' ? args.op.trim() : '';
+    if (rawOp && !VALID_OPS.has(rawOp)) {
+        return { ok: false, reason: `"op":"${rawOp}" is not one of grant/remove/equip/relocate/modify` };
+    }
     const op: InventoryProposal['op'] = VALID_OPS.has(rawOp) ? (rawOp as InventoryProposal['op']) : 'grant';
 
     const rawKind = typeof args.kind === 'string' ? args.kind : '';
@@ -565,7 +428,7 @@ export function handleProposeInventoryTool(
     const quality: InventoryProposal['quality'] = VALID_QUALITIES.has(rawQuality) ? (rawQuality as InventoryProposal['quality']) : 'common';
 
     const rawScalingStat = typeof args.scalingStat === 'string' ? args.scalingStat : '';
-    const scalingStat: InventoryProposal['scalingStat'] = VALID_SCALING_STATS.has(rawScalingStat) ? (rawScalingStat as InventoryProposal['scalingStat']) : 'STR';
+    const scalingStat: InventoryProposal['scalingStat'] = VALID_SCALING_STATS.has(rawScalingStat) ? (rawScalingStat as InventoryProposal['scalingStat']) : 'PWR';
 
     const rawRange = typeof args.range === 'string' ? args.range : '';
     const range: InventoryProposal['range'] = VALID_RANGES.has(rawRange) ? (rawRange as InventoryProposal['range']) : 'Close';
@@ -578,6 +441,29 @@ export function handleProposeInventoryTool(
     const equip = typeof args.equip === 'boolean' ? args.equip : false;
     const description = typeof args.description === 'string' ? args.description : '';
 
+    const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(args, key);
+
+    // `remove` without qty takes exactly one copy out of the stack; `grant`
+    // without qty adds one. `modify` leaves qty untouched when it is absent —
+    // it is the NEW ABSOLUTE quantity, not a delta, so a default would be a
+    // silent overwrite of the player's stack.
+    let qty = typeof args.qty === 'number' && Number.isFinite(args.qty)
+        ? Math.max(1, Math.floor(args.qty))
+        : undefined;
+    if (op === 'remove' && qty === undefined) qty = 1;
+    if (op === 'grant' && qty === undefined) qty = 1;
+
+    // AC is the single number the GM may supply. It is an armor-only bonus on
+    // top of the sheet's baseAC; when omitted the engine derives it from rarity.
+    // A GM-supplied value is clamped so a hallucination cannot produce AC 999.
+    const rawAc = typeof args.ac === 'number' && Number.isFinite(args.ac) ? args.ac : undefined;
+    let ac: number | undefined;
+    if (kind === 'armor') {
+        ac = rawAc !== undefined ? clampArmorAc(rawAc) : deriveArmorAc(quality as ItemQuality);
+    }
+
+    const newName = typeof args.newName === 'string' && args.newName.trim() ? args.newName.trim() : undefined;
+
     const fromLocationTag = typeof args.fromLocationTag === 'string' && args.fromLocationTag.trim()
         ? normalizeLocationTag(args.fromLocationTag)
         : undefined;
@@ -586,40 +472,183 @@ export function handleProposeInventoryTool(
         ? normalizeLocationTag(args.locationTag)
         : 'inventory';
 
-    const proposal: InventoryProposal = {
-        name, op, kind, quality, scalingStat, range, properties, equip, description,
-        fromLocationTag, locationTag
-    };
+    let patch: InventoryProposalPatch | undefined;
+    if (op === 'modify') {
+        const p: InventoryProposalPatch = {};
+        if (newName) p.name = newName;
+        if (hasOwn('kind')) p.kind = kind;
+        if (hasOwn('quality')) p.quality = quality;
+        if (hasOwn('scalingStat')) p.scalingStat = scalingStat;
+        if (hasOwn('range')) p.range = range;
+        if (hasOwn('properties')) p.properties = properties;
+        if (hasOwn('description')) p.description = description;
+        if (hasOwn('equip')) p.equip = equip;
+        if (hasOwn('qty')) p.qty = Math.max(1, Math.floor(Number(args.qty)) || 1);
+        if (hasOwn('ac')) p.ac = rawAc !== undefined ? clampArmorAc(rawAc) : deriveArmorAc(quality as ItemQuality);
+        if (hasOwn('locationTag')) p.locationTag = locationTag;
+        patch = p;
+    }
+
+    const ammoCount = typeof args.ammoCount === 'number' && Number.isFinite(args.ammoCount) ? args.ammoCount : undefined;
+    const maxAmmo = typeof args.maxAmmo === 'number' && Number.isFinite(args.maxAmmo) ? args.maxAmmo : undefined;
+    const damageDice = typeof args.damageDice === 'string' && args.damageDice.trim() ? args.damageDice.trim() : undefined;
+    const damageType = typeof args.damageType === 'string' && args.damageType.trim() ? args.damageType.trim() : undefined;
+    const ammoType = typeof args.ammoType === 'string' && args.ammoType.trim() ? args.ammoType.trim() : undefined;
 
     return {
-        toolResult: JSON.stringify({ status: 'staged', name, op, kind, quality, fromLocationTag, locationTag }),
-        proposal,
+        ok: true,
+        proposal: {
+            name, op, kind, quality, scalingStat, range, properties, equip, description,
+            fromLocationTag, locationTag,
+            qty, ammoCount, maxAmmo, damageDice, damageType, ammoType,
+            ac, patch,
+        },
     };
 }
 
-export type StartCombatHandlerResult = {
-    toolResult: string;
-    proposal?: ParsedCombatArgs;
-};
+/** Shape hint the model gets back when it staged nothing, so it can retry. */
+const PROPOSE_SHAPE_ERROR =
+    'Nothing was staged. Provide EITHER a top-level "name" for a single item, OR an "items" array of up to ' +
+    `${MAX_PROPOSALS_PER_CALL} objects. Every entry needs a non-empty "name" and an "op" of grant / remove / equip / relocate / modify. ` +
+    'Do not narrate the change as done until this call reports status "staged" with count > 0 — the player must confirm it first.';
 
-export function handleStartCombatTool(toolArguments: string, npcLedger: readonly NPCEntry[] = [], elementPreset?: ElementPresetId): StartCombatHandlerResult {
-    const parsed = parseCombatArgs(toolArguments, npcLedger, normalizePreset(elementPreset ?? activeToolElementPreset()));
-    if (!parsed.ok) {
-        return { toolResult: `start_combat was not accepted: ${parsed.error}. Fix the arguments and call it again, or continue the scene in narration.` };
+/**
+ * Handles `propose_inventory_change` tool calls. Pure parsing + clamping — no LLM
+ * call, no mutation. Returns every normalized {@link InventoryProposal} for the
+ * caller to stage for user confirmation. Accepts either a single top-level item
+ * or an `items` array (batch); malformed entries are rejected with a reason the
+ * model can act on instead of silently becoming "Unknown Item" rows.
+ */
+export function handleProposeInventoryTool(
+    toolArguments: string
+): ProposeInventoryHandlerResult {
+    let args: Record<string, unknown> = {};
+    let parsedJson = true;
+    try { args = JSON.parse(toolArguments); } catch { parsedJson = false; }
+
+    if (!parsedJson || args === null || typeof args !== 'object' || Array.isArray(args)) {
+        return { toolResult: JSON.stringify({ status: 'rejected', count: 0, items: [], error: PROPOSE_SHAPE_ERROR }), proposals: [] };
     }
-    const notes = objectiveToolNotes(parsed.value.combatants, parsed.value.objective, parsed.value.map, parsed.notes);
-    const adjusted = notes.length > 0
-        ? `\n\nThe fight objective was adjusted; the fight will be played this way, so keep the scene consistent with it: ${notes.join(' ')}`
-        : '';
-    const signatures = signatureToolNotes(parsed.value.combatants);
-    const reworked = signatures.length > 0
-        ? `\n\nSignature moves were adjusted; the fight will use them this way: ${signatures.join(' ')}`
-        : '';
-    const elementNotes = elementToolNotes(parsed.drops);
-    const dropped = elementNotes.length > 0
-        ? `\n\nSome elements were dropped; the fight will not use them: ${elementNotes.join(' ')}`
-        : '';
-    return { toolResult: `${START_COMBAT_TOOL_RESULT}${adjusted}${reworked}${dropped}`, proposal: parsed.value };
+
+    const rejected: { index: number; reason: string }[] = [];
+    const proposals: InventoryProposal[] = [];
+
+    const collect = (raw: unknown, index: number) => {
+        if (proposals.length >= MAX_PROPOSALS_PER_CALL) {
+            rejected.push({ index, reason: `over the ${MAX_PROPOSALS_PER_CALL}-item cap` });
+            return;
+        }
+        const parsed = parseProposalArgs(raw);
+        if (parsed.ok) proposals.push(parsed.proposal);
+        else rejected.push({ index, reason: parsed.reason });
+    };
+
+    if (Array.isArray(args.items)) {
+        if (args.items.length === 0) rejected.push({ index: -1, reason: '"items" was an empty array' });
+        for (let i = 0; i < args.items.length; i++) collect(args.items[i], i);
+    } else if (args.items !== undefined) {
+        rejected.push({ index: -1, reason: '"items" must be an array of objects' });
+    } else {
+        collect(args, 0);
+    }
+
+    if (proposals.length === 0) {
+        return {
+            toolResult: JSON.stringify({
+                status: 'rejected',
+                count: 0,
+                items: [],
+                rejected,
+                error: PROPOSE_SHAPE_ERROR,
+            }),
+            proposals,
+        };
+    }
+
+    return {
+        toolResult: JSON.stringify({
+            status: 'staged',
+            count: proposals.length,
+            items: proposals.map(p => ({
+                name: p.name, op: p.op, kind: p.kind, qty: p.qty ?? 1,
+                ...(p.ac !== undefined ? { ac: p.ac } : {}),
+                ...(p.patch?.name ? { newName: p.patch.name } : {}),
+                ...(p.op === 'modify' ? { modifiedFields: Object.keys(p.patch ?? {}) } : {}),
+            })),
+            ...(rejected.length > 0 ? { rejected } : {}),
+            ...(rejected.length > 0 ? { note: 'Some entries were dropped — see "rejected". Narrate ONLY the items listed in "items".' } : {}),
+            more: true,
+        }),
+        proposals,
+        proposal: proposals[0],
+    };
+}
+
+const VALID_REWARD_CATEGORIES: readonly InventoryItemCategory[] = [
+    'weapon', 'armor', 'consumable', 'currency', 'key', 'parts', 'chemical',
+    'info', 'ammo', 'medical', 'tool', 'misc', 'equipped', 'ranged',
+];
+const VALID_REWARD_CATEGORIES_SET = new Set<string>(VALID_REWARD_CATEGORIES);
+const isInventoryItemCategory = (value: string): value is InventoryItemCategory =>
+    VALID_REWARD_CATEGORIES_SET.has(value);
+
+/** Handles `create_quest` tool calls. Pure parsing — returns a normalized
+ *  suggestion for the caller to stage for player approval (never mutates). */
+export function handleCreateQuestTool(
+    toolArguments: string
+): QuestHandlerResult {
+    let args: Record<string, unknown> = {};
+    try { args = JSON.parse(toolArguments); } catch { /* ignore */ }
+
+    const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : 'Untitled Quest';
+
+    let objectives: string[] = [];
+    if (Array.isArray(args.objectives)) {
+        objectives = args.objectives.filter((o: unknown): o is string => typeof o === 'string').map(o => o.trim()).filter(Boolean);
+    }
+
+    let rewards: QuestRewards | undefined;
+    if (args.rewards && typeof args.rewards === 'object') {
+        const r = args.rewards as Record<string, unknown>;
+        const parsed: QuestRewards = {};
+        if (typeof r.xp === 'number') parsed.xp = r.xp;
+        if (Array.isArray(r.items)) {
+            const items = r.items
+                .filter((x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object')
+                .map((x): QuestRewardItem => {
+                    const rawName = typeof x.name === 'string' ? x.name.trim() : '';
+                    const rawCategory = typeof x.category === 'string' ? x.category : '';
+                    return {
+                        name: rawName || 'Unknown Item',
+                        qty: typeof x.qty === 'number' ? Math.max(1, Math.floor(x.qty) || 1) : undefined,
+                        category: isInventoryItemCategory(rawCategory) ? rawCategory : 'misc',
+                    };
+                });
+            if (items.length > 0) parsed.items = items;
+        }
+        if (typeof r.note === 'string' && r.note.trim()) parsed.note = r.note.trim();
+        if (Object.keys(parsed).length > 0) rewards = parsed;
+    }
+
+    const suggestion: QuestSuggestion = {
+        id: uid(),
+        kind: 'new',
+        title,
+        idSlug: sanitizeModelSlug(args.idSlug),
+        description: typeof args.description === 'string' && args.description.trim() ? args.description.trim() : undefined,
+        giver: typeof args.giver === 'string' && args.giver.trim() ? args.giver.trim() : undefined,
+        sceneId: typeof args.sceneId === 'string' && args.sceneId.trim() ? args.sceneId.trim() : undefined,
+        rationale: typeof args.rationale === 'string' && args.rationale.trim() ? args.rationale.trim() : undefined,
+        objectives,
+        isSideQuest: typeof args.isSideQuest === 'boolean' ? args.isSideQuest : undefined,
+        rewards,
+        firstSeen: Date.now(),
+    };
+
+    return {
+        toolResult: JSON.stringify({ status: 'suggested', title, objectives: objectives.length }),
+        questSuggestion: suggestion,
+    };
 }
 
 function parseAndRoll(expr: string): { total: number; breakdown: string; sides: number; count: number } {
@@ -647,11 +676,7 @@ export function handleDiceTool(
     let args: { dice?: string; reason?: string; category?: string } = {};
     try { args = JSON.parse(toolArguments); } catch { /* ignore */ }
 
-    // No die named: roll the one the campaign assigns, and report what was rolled.
-    const dice = typeof args.dice === 'string' && args.dice.trim()
-        ? args.dice
-        : defaultDiceFor(ctx.diceSystem, args.category) ?? '1d20';
-    const { total, breakdown, sides } = parseAndRoll(dice);
+    const { total, breakdown, sides } = parseAndRoll(args.dice ?? '1d20');
 
     // Look up the DieType by face count for tier mapping
     let tier: string | null = null;
@@ -661,7 +686,7 @@ export function handleDiceTool(
     }
 
     const payload: Record<string, unknown> = {
-        dice,
+        dice: args.dice ?? '1d20',
         reason: args.reason ?? '',
         result: total,
         breakdown

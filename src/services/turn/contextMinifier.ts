@@ -167,10 +167,12 @@ export function minifyNPCBlock(npcs: NPCEntry[]): string {
     return `[NPC_CTX]\n${lines}\n[/NPC_CTX]`;
 }
 
-const CATEGORY_ORDER: InventoryItemCategory[] = ['equipped', 'weapon', 'armor', 'consumable', 'key', 'currency', 'misc'];
+const CATEGORY_ORDER: InventoryItemCategory[] = ['equipped', 'weapon', 'armor', 'ammo', 'ranged', 'vehicle', 'consumable', 'medical', 'key', 'currency', 'parts', 'chemical', 'info', 'tool', 'misc'];
 
 const CATEGORY_LABELS: Record<string, string> = {
-    equipped: 'EQP', weapon: 'WPN', armor: 'ARM', consumable: 'CON', key: 'KEY', currency: 'CR', misc: 'MSC',
+    equipped: 'EQP', weapon: 'WPN', armor: 'ARM', ammo: 'AMO', ranged: 'RNG', vehicle: 'VEH', consumable: 'CON',
+    medical: 'MED', key: 'KEY', currency: 'CR', parts: 'PTS', chemical: 'CHM',
+    info: 'INF', tool: 'TL', misc: 'MSC',
 };
 
 function groupByCategory(items: InventoryItem[]): Map<string, InventoryItem[]> {
@@ -183,6 +185,27 @@ function groupByCategory(items: InventoryItem[]): Map<string, InventoryItem[]> {
     return map;
 }
 
+/** Damage / ammo / AC suffix shared by the recommender index and the GM inventory block. */
+function inventoryStatParts(item: InventoryItem): string[] {
+    const parts: string[] = [];
+    if (item.damageDice) {
+        parts.push(`{${item.damageDice}${item.damageType ? ' ' + item.damageType : ''}}`);
+    }
+    if (item.category === 'armor' && item.ac !== undefined) {
+        parts.push(`[AC+${item.ac}]`);
+    }
+    const caliber = item.ammoType && item.ammoType.trim() ? ` ${item.ammoType.trim()}` : '';
+    if (item.ammoCount !== undefined || item.maxAmmo !== undefined) {
+        const count = item.ammoCount ?? 0;
+        const cap = item.maxAmmo !== undefined ? `/${item.maxAmmo}` : '';
+        const unit = item.category === 'ammo' ? ' rds' : '';
+        parts.push(`[${count}${cap}${unit}${caliber}]`);
+    } else if (caliber && (item.category === 'ranged' || item.category === 'ammo')) {
+        parts.push(`[${caliber.trim()}]`);
+    }
+    return parts;
+}
+
 export function buildInventoryIndex(items: InventoryItem[]): string {
     if (items.length === 0) return '[INVENTORY INDEX]\nEmpty\n[/INVENTORY]';
     const grouped = groupByCategory(items);
@@ -192,6 +215,7 @@ export function buildInventoryIndex(items: InventoryItem[]): string {
         if (!group || group.length === 0) continue;
         const entries = group.map(i => {
             let s = i.qty > 1 ? `${i.name} (x${i.qty})` : i.name;
+            s += inventoryStatParts(i).map(part => ` ${part}`).join('');
             if (i.locationTag && i.locationTag !== 'inventory') s += ` [at: ${i.locationTag}]`;
             if (i.keywords.length > 0) s += ` (${i.keywords.slice(0, 4).join(',')})`;
             return s;
@@ -234,6 +258,7 @@ export function minifySelectedInventory(
         const tag = CATEGORY_LABELS[cat] || cat.toUpperCase().slice(0, 3);
         const entries = group.map(i => {
             let s = i.qty > 1 ? `${i.name}(x${i.qty})` : i.name;
+            s += inventoryStatParts(i).join('');
             if (i.locationTag && i.locationTag !== 'inventory') s += `[at:${i.locationTag}]`;
             return s;
         }).join(', ');
